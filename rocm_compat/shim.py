@@ -36,6 +36,84 @@ def _patch_cuda_aliases() -> None:
         logger.info("[ROCm shim] torch.cuda confirmed available (ROCm/HIP backend)")
 
 
+def _patch_cuda_extension_loading() -> None:
+    """Wrap CUDA extension loaders so they no-op gracefully on ROCm.
+
+    # Why: custom CUDA .so extensions may not be compiled for ROCm.
+    """
+    import torch
+
+    _orig_load_library = torch.ops.load_library
+
+    def _safe_load_library(path):
+        try:
+            return _orig_load_library(path)
+        except (OSError, RuntimeError):
+            return _warn(f"load_library({path})", "no-op (library unavailable on ROCm)")
+
+    torch.ops.load_library = _safe_load_library
+
+    try:
+        import torch.utils.cpp_extension as _cpp_ext
+
+        _orig_cpp_load = _cpp_ext.load
+
+        def _safe_cpp_load(*args, **kwargs):
+            try:
+                return _orig_cpp_load(*args, **kwargs)
+            except (OSError, RuntimeError):
+                name = kwargs.get("name", args[0] if args else "<unknown>")
+                return _warn(f"cpp_extension.load({name})", "no-op (library unavailable on ROCm)")
+
+        _cpp_ext.load = _safe_cpp_load
+    except (ImportError, AttributeError):
+        pass
+
+
+def _patch_triton_import() -> None:
+    """Install a stub for `triton` when it is not available on ROCm.
+
+    # Why: Cosmos may import triton for fused kernels; ROCm triton support is experimental.
+    """
+    if "triton" in sys.modules:
+        return
+
+    import types
+
+    _warned = {"done": False}
+
+    class _TritonStubModule(types.ModuleType):
+        def __getattr__(self, name):
+            if not _warned["done"]:
+                _warn("triton", "no-op stub (triton unavailable on ROCm)")
+                _warned["done"] = True
+
+            def _noop(*args, **kwargs):
+                return None
+
+            return _noop
+
+    class _TritonFinder:
+        def find_module(self, fullname, path=None):  # legacy hook
+            if fullname == "triton" or fullname.startswith("triton."):
+                return self
+            return None
+
+        def load_module(self, fullname):
+            if fullname not in sys.modules:
+                if not _warned["done"]:
+                    _warn("triton", "no-op stub (triton unavailable on ROCm)")
+                    _warned["done"] = True
+                mod = _TritonStubModule(fullname)
+                mod.__package__ = fullname.rpartition(".")[0]
+                mod.__loader__ = self
+                mod.__spec__ = None
+                sys.modules[fullname] = mod
+            return sys.modules[fullname]
+
+    sys.meta_path.append(_TritonFinder())
+
+
 def apply_shim():
     """Apply all ROCm/HIP compatibility patches.
 
@@ -46,4 +124,6 @@ def apply_shim():
         logger.debug("[ROCm shim] already applied — skipping")
         return
     _patch_cuda_aliases()
+    _patch_cuda_extension_loading()
+    _patch_triton_import()
     _shim_applied = True
