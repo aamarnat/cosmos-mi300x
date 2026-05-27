@@ -15,6 +15,9 @@ build/
 venv/
 env/
 
+# Generated dependency output (created by scripts/extract_cosmos_deps.py)
+deps/cosmos_original_deps.txt
+
 # Editor / OS artifacts
 .DS_Store
 *.swp
