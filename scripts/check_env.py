@@ -2,20 +2,88 @@
 
 import sys
 import os
+import re
 import json
+import subprocess
 
 
 # ---------------------------------------------------------------------------
-# Stub helpers — will be fully implemented in the next subtask
+# Environment-detection helpers
 # ---------------------------------------------------------------------------
 
 def get_rocm_version() -> str:
-    """Return the ROCm version string, or 'unknown' if it cannot be determined."""
+    """Return the ROCm version string, or 'unknown' if it cannot be determined.
+
+    Resolution order:
+    1. Read ``$ROCM_PATH/.info/version`` (falls back to ``/opt/rocm/.info/version``).
+    2. Parse the output of ``rocminfo`` for a version line.
+    3. Return ``'unknown'``.
+    """
+    # --- Attempt 1: version file ---
+    try:
+        rocm_root = os.environ.get("ROCM_PATH", "/opt/rocm")
+        version_file = os.path.join(rocm_root, ".info", "version")
+        with open(version_file, "r") as fh:
+            contents = fh.read().strip()
+        if contents:
+            return contents
+    except OSError:
+        pass
+
+    # --- Attempt 2: rocminfo ---
+    try:
+        result = subprocess.run(
+            ["rocminfo"],
+            capture_output=True,
+            text=True,
+        )
+        for line in result.stdout.splitlines():
+            # Match lines such as:
+            #   "Runtime Version:         5.4.3"
+            #   "ROCm System Management Interface  |  ROCM-SMI version: 1.4.1"
+            match = re.search(r"(?:Runtime Version|ROCM-SMI version)[:\s]+(\S+)", line)
+            if match:
+                return match.group(1)
+    except OSError:
+        pass
+
     return "unknown"
 
 
 def get_driver_version() -> str:
-    """Return the GPU driver version string, or 'unknown' if it cannot be determined."""
+    """Return the GPU driver (amdgpu) version string, or 'unknown'.
+
+    Resolution order:
+    1. Read ``/sys/module/amdgpu/version``.
+    2. Parse the output of ``rocm-smi --showdriverversion`` for a version string.
+    3. Return ``'unknown'``.
+    """
+    # --- Attempt 1: kernel module sysfs ---
+    try:
+        sysfs_path = os.path.join("/sys", "module", "amdgpu", "version")
+        with open(sysfs_path, "r") as fh:
+            contents = fh.read().strip()
+        if contents:
+            return contents
+    except OSError:
+        pass
+
+    # --- Attempt 2: rocm-smi ---
+    try:
+        result = subprocess.run(
+            ["rocm-smi", "--showdriverversion"],
+            capture_output=True,
+            text=True,
+        )
+        # rocm-smi output typically looks like:
+        #   "Driver version          : 5.18.13"
+        # We look for the first recognisable version token (digits, dots, hyphens).
+        match = re.search(r"(\d[\d.\-]+)", result.stdout)
+        if match:
+            return match.group(1)
+    except OSError:
+        pass
+
     return "unknown"
 
 
