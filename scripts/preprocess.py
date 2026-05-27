@@ -1,5 +1,7 @@
 """preprocess.py – PIL-image preprocessing for diffusion-model inference."""
 
+import time
+
 import numpy as np
 import torch
 from PIL import Image
@@ -10,13 +12,20 @@ def preprocess_image(
     target_height: int = 1024,
     target_width: int = 1024,
     dtype: torch.dtype = torch.float16,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, float]:
     """Resize and normalise a PIL image into a model-ready tensor.
 
     Steps: resize (Lanczos) → numpy uint8 → float32 tensor →
     [0,255]→[0,1]→[-1,1] normalisation → (1,C,H,W) → cast to *dtype*.
     Raises ``ValueError`` on any shape or dtype mismatch (no silent failures).
+
+    Returns:
+        tensor:  Preprocessed image tensor of shape (1, 3, H, W).
+        elapsed: Wall-clock seconds spent in this section, measured with
+                 ``time.perf_counter()`` per project timing conventions.
     """
+    t0 = time.perf_counter()
+
     # 1. Resize to target spatial dimensions.
     resized: Image.Image = pil_image.resize(
         (target_width, target_height), resample=Image.LANCZOS
@@ -47,4 +56,5 @@ def preprocess_image(
             f"dtype mismatch: expected {dtype}, got {tensor.dtype}"
         )
 
-    return tensor
+    elapsed = time.perf_counter() - t0
+    return tensor, elapsed
