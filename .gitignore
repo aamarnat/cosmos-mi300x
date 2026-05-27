@@ -23,3 +23,4 @@ deps/cosmos_original_deps.txt
 *.swp
 *.swo
 deps/classification.json
+deps/requirements_rocm.txt
