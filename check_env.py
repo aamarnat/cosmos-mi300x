@@ -46,8 +46,9 @@ def main() -> None:
         try:
             out = subprocess.check_output(
                 [os.path.join(rocm_path, "bin", "rocminfo")],
+                text=True,
                 stderr=subprocess.STDOUT,
-            ).decode()
+            )
             m = re.search(r"Runtime Version:\s+(.+)", out)
             if m:
                 rocm_version = m.group(1).strip()
@@ -59,8 +60,9 @@ def main() -> None:
         try:
             out = subprocess.check_output(
                 ["rocm-smi", "--version"],
+                text=True,
                 stderr=subprocess.STDOUT,
-            ).decode()
+            )
             m = re.search(r"(\d+\.\d+[\.\d]*)", out)
             if m:
                 rocm_version = m.group(1)
