@@ -94,7 +94,30 @@ def _patch_triton_import() -> None:
             return _noop
 
     class _TritonFinder:
-        def find_module(self, fullname, path=None):  # legacy hook
+        """Meta-path finder that intercepts triton imports."""
+
+        # -- modern protocol (PEP 451): find_spec --
+        def find_spec(self, fullname, path, target=None):
+            if fullname == "triton" or fullname.startswith("triton."):
+                from importlib.machinery import ModuleSpec
+                return ModuleSpec(fullname, self)
+            return None
+
+        def create_module(self, spec):
+            if not _warned["done"]:
+                _warn("triton", "no-op stub (triton unavailable on ROCm)")
+                _warned["done"] = True
+            mod = _TritonStubModule(spec.name)
+            mod.__package__ = spec.name.rpartition(".")[0] or spec.name
+            mod.__loader__ = self
+            mod.__spec__ = spec
+            return mod
+
+        def exec_module(self, module):
+            pass  # stub is ready as-is
+
+        # -- legacy protocol (PEP 302): find_module / load_module --
+        def find_module(self, fullname, path=None):
             if fullname == "triton" or fullname.startswith("triton."):
                 return self
             return None
@@ -105,7 +128,7 @@ def _patch_triton_import() -> None:
                     _warn("triton", "no-op stub (triton unavailable on ROCm)")
                     _warned["done"] = True
                 mod = _TritonStubModule(fullname)
-                mod.__package__ = fullname.rpartition(".")[0]
+                mod.__package__ = fullname.rpartition(".")[0] or fullname
                 mod.__loader__ = self
                 mod.__spec__ = None
                 sys.modules[fullname] = mod
