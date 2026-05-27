@@ -137,6 +137,58 @@ def _patch_triton_import() -> None:
     sys.meta_path.append(_TritonFinder())
 
 
+def _patch_flash_attn_import() -> None:
+    """Inject a ``flash_attn`` stub backed by ``torch.nn.functional.scaled_dot_product_attention``.
+
+    # Why: flash-attention ships CUDA-only wheels; on ROCm we fall back to PyTorch's
+    # built-in SDPA which uses the HIP/MIOpen math back-end.
+
+    The stub supports the primary entry-point used by Cosmos:
+      - ``flash_attn_func(q, k, v, *, softmax_scale=None, causal=False)``
+
+    Variable-length batches (``flash_attn_varlen_func``) are *not* supported and
+    will raise ``NotImplementedError`` to surface the gap clearly.
+    """
+    if "flash_attn" in sys.modules:
+        return
+
+    import types
+    import torch
+    import torch.nn.functional as F
+
+    _warn("flash_attn", "torch.nn.functional.scaled_dot_product_attention (SDPA)")
+
+    def _flash_attn_func(q, k, v, softmax_scale=None, causal=False, **_ignored):
+        """SDPA-backed drop-in for ``flash_attn.flash_attn_func``.
+
+        Expects inputs in (B, S, H, D) layout (same as flash-attn v2 convention).
+        """
+        # flash-attn layout: (B, S, H, D) → SDPA layout: (B, H, S, D)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        scale = softmax_scale  # None → SDPA uses 1/sqrt(D) automatically
+        out = F.scaled_dot_product_attention(q, k, v, scale=scale, is_causal=causal)
+
+        # Restore flash-attn layout: (B, H, S, D) → (B, S, H, D)
+        return out.transpose(1, 2)
+
+    def _flash_attn_varlen_func(*args, **kwargs):
+        raise NotImplementedError(
+            "[ROCm shim] flash_attn_varlen_func is not supported by the SDPA fallback. "
+            "Use flash_attn_func with padded tensors instead."
+        )
+
+    stub = types.ModuleType("flash_attn")
+    stub.__package__ = "flash_attn"
+    stub.__spec__ = None
+    stub.flash_attn_func = _flash_attn_func
+    stub.flash_attn_varlen_func = _flash_attn_varlen_func
+
+    sys.modules["flash_attn"] = stub
+
+
 def apply_shim():
     """Apply all ROCm/HIP compatibility patches.
 
@@ -149,4 +201,5 @@ def apply_shim():
     _patch_cuda_aliases()
     _patch_cuda_extension_loading()
     _patch_triton_import()
+    _patch_flash_attn_import()
     _shim_applied = True
