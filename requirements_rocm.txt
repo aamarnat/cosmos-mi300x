@@ -1,0 +1,94 @@
+# =============================================================================
+# requirements_rocm.txt — ROCm/MI300X-compatible requirements for Cosmos (ces2025)
+# Derived from: cosmos_deps_audit.md (2026-05-27)
+# Usage: pip install -r requirements_rocm.txt
+# Prerequisites (system-level): ROCm >=6.1, HIP driver (amdgpu-dkms), Python 3.10-3.12
+# =============================================================================
+
+# --- ROCm wheel index (no hardcoded local paths) ---------------------------
+--extra-index-url https://download.pytorch.org/whl/rocm6.1
+
+# --- Section 1: torch stack — CUDA → ROCm replacements ---------------------
+
+# replaced CUDA-only NVIDIA PyTorch wheel with AMD ROCm build (+rocm6.1 ABI)
+torch==2.4.0+rocm6.1
+# replaced CUDA-only torchvision with ROCm build; ops compile against HIP
+torchvision==0.19.0+rocm6.1
+# replaced CUDA-only torchaudio with ROCm build; CUDA DSP kernels are disabled
+torchaudio==2.4.0+rocm6.1
+
+# --- Section 2: attention/kernel packages — CUDA-only; ROCm replacements ---
+
+# replaced CUDA/cuDNN flash-attn with ROCm fork (HIP/aotriton backend);
+# if no pre-built wheel: pip install git+https://github.com/ROCm/flash-attention@v2.6.3-cktile
+flash-attn==2.6.3  # --find-links https://github.com/ROCm/flash-attention/releases
+
+# replaced CUDA+cuDNN-only NVIDIA apex with ROCm community fork;
+# FusedAdam/FusedLayerNorm available; source build: git+https://github.com/ROCm/apex@rocm6.1
+apex==0.1+rocm6.1  # --find-links https://github.com/ROCm/apex/releases
+
+# STUBBED: transformer-engine — no complete ROCm port; TE's FP8 pipeline needs CUDA/cuDNN.
+# Cosmos DotProductAttention must fall back to F.scaled_dot_product_attention in BF16.
+# Set COSMOS_DISABLE_TRANSFORMER_ENGINE=1 to bypass import guards.
+# transformer-engine==1.11.0   # DISABLED — CUDA-only; no ROCm wheel
+
+# SKIPPED: xformers — not imported anywhere in Cosmos source (audit §3);
+# Cosmos uses a custom SDPA wrapper backed by F.scaled_dot_product_attention (ROCm-safe).
+# xformers==0.0.27.post2       # SKIPPED — not imported; native SDPA fallback is active
+
+# SKIPPED: triton — triton-rocm (gfx942/MI300X target) is bundled with the +rocm torch wheel;
+# installing standalone triton would create a conflicting package.
+# triton==3.0.0                # SKIPPED — provided by torch==2.4.0+rocm6.1
+
+# --- Section 3: NeMo/Megatron stack — partial ROCm support -----------------
+
+# replaced NVIDIA megatron-core with ROCm fork; disable fused CUDA kernels via:
+#   CUDA_DEVICE_MAX_CONNECTIONS=1  NO_PERSIST_LAYER_NORM=1
+# Source: pip install git+https://github.com/ROCm/Megatron-LM@core_r0.8.0
+megatron-core==0.8.0  # ROCm/Megatron-LM fork tag; upstream pin for ABI stability
+
+# STUBBED: nemo-toolkit — depends on apex+TE+flash-attn CUDA paths; no ROCm NeMo release.
+# NeMo tokenizer/post-training path must be skipped; set COSMOS_DISABLE_NEMO=1.
+# nemo-toolkit==2.1.0          # DISABLED — CUDA-only; stub imports on ROCm
+
+# NeMo-Run is pure orchestration with no CUDA kernel deps — safe to install.
+NeMo-Run==0.1.0  # unchanged from upstream
+
+# megatron-energon is a pure data pipeline library — no GPU kernel deps.
+megatron-energon==4.0.0  # unchanged from upstream
+
+# --- Section 4: core Cosmos deps — safe on ROCm (from requirements.txt) ----
+
+einops==0.7.0               # unchanged from upstream
+einx==0.1.3                 # unchanged from upstream
+huggingface-hub==0.26.2     # unchanged from upstream (upstream lower-bound >=0.26.2)
+transformers==4.48.0        # unchanged from upstream
+peft==0.14.0                # unchanged from upstream (LoRA compat with transformers 4.48)
+sentencepiece==0.2.0        # unchanged from upstream
+safetensors==0.4.5          # unchanged from upstream; needed for checkpoint loading
+
+# --- Section 5: media/I-O deps — safe on ROCm ------------------------------
+
+av==13.1.0                  # unchanged from upstream (PyAV; C/FFmpeg bindings)
+imageio==2.36.1             # unchanged from upstream
+imageio-ffmpeg==0.5.1       # unchanged from upstream (FFmpeg backend for imageio)
+mediapy==1.2.3              # unchanged from upstream
+moviepy==1.0.3              # unchanged from upstream (NeMo sub-dep; video processing)
+pyav==13.1.0                # unchanged from upstream (nemo/requirements.txt entry)
+
+# --- Section 6: utility/infrastructure deps — safe on ROCm -----------------
+
+hydra-core==1.3.2           # unchanged from upstream
+iopath==0.1.10              # unchanged from upstream
+loguru==0.7.2               # unchanged from upstream
+nltk==3.9.1                 # unchanged from upstream
+pillow==11.1.0              # unchanged from upstream
+termcolor==2.5.0            # unchanged from upstream
+better-profanity==0.7.0     # unchanged from upstream
+
+# upstream pins via git SHA b843f45; versioned here for reproducibility; no CUDA deps.
+pytorch-retinaface==0.0.1   # mirrors git+https://github.com/biubug6/Pytorch_Retinaface@b843f45
+
+# =============================================================================
+# Last updated: 2026-05-27. Re-audit on new Cosmos release or ROCm target change.
+# =============================================================================
