@@ -22,3 +22,4 @@ deps/cosmos_original_deps.txt
 .DS_Store
 *.swp
 *.swo
+deps/classification.json
