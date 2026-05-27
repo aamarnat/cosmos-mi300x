@@ -1,0 +1,20 @@
+# Consolidated Cosmos dependency list
+# Generated from: /tmp/fake_cosmos
+# Source files parsed: 5
+# Total unique dependencies: 13
+#
+# Format: <package[specifier]>  # from <source_file>
+#
+accelerate>=0.20  # from setup.py
+black  # from pyproject.toml
+diffusers>=0.24  # from pyproject.toml
+einops==0.7.0  # from requirements.txt
+numpy>=1.23.0  # from requirements.txt
+packaging  # from setup.py
+Pillow>=9.0  # from requirements/extra.txt
+pydantic>=1.10  # from setup.cfg
+pytest>=7  # from pyproject.toml
+requests  # from requirements/extra.txt
+torch>=2.0  # from requirements.txt
+tqdm  # from setup.cfg
+transformers>=4.36  # from pyproject.toml
