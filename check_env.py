@@ -2,6 +2,7 @@
 """Environment sanity checks for Cosmos 2.5 MI300X benchmark."""
 
 import os
+import re
 import subprocess
 import sys
 
@@ -18,7 +19,8 @@ def main() -> None:
     # ------------------------------------------------------------------
     # Check 1 – Python version (always passes)
     # ------------------------------------------------------------------
-    record("Python version", True, sys.version.split("\n")[0].strip())
+    version_string = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    record("Python version", True, version_string)
 
     # ------------------------------------------------------------------
     # Check 2 – PyTorch version + HIP marker
@@ -31,7 +33,7 @@ def main() -> None:
         passed = hip is not None
         record("PyTorch + HIP", passed, f"torch {version}, HIP {hip}")
     except ImportError:
-        record("PyTorch + HIP", False, "torch not importable")
+        record("PyTorch + HIP", False, "torch not installed")
 
     # ------------------------------------------------------------------
     # Check 3 – ROCm version
@@ -43,13 +45,12 @@ def main() -> None:
     if rocm_version is None:
         try:
             out = subprocess.check_output(
-                [f"{rocm_path}/bin/rocminfo"], stderr=subprocess.STDOUT, text=True
-            )
-            for line in out.splitlines():
-                low = line.lower()
-                if "rocm runtime" in low or "version" in low:
-                    rocm_version = line.strip()
-                    break
+                [os.path.join(rocm_path, "bin", "rocminfo")],
+                stderr=subprocess.STDOUT,
+            ).decode()
+            m = re.search(r"Runtime Version:\s+(.+)", out)
+            if m:
+                rocm_version = m.group(1).strip()
         except Exception:
             pass
 
@@ -57,9 +58,12 @@ def main() -> None:
     if rocm_version is None:
         try:
             out = subprocess.check_output(
-                ["rocm-smi", "--version"], stderr=subprocess.STDOUT, text=True
-            )
-            rocm_version = out.strip().splitlines()[0]
+                ["rocm-smi", "--version"],
+                stderr=subprocess.STDOUT,
+            ).decode()
+            m = re.search(r"(\d+\.\d+[\.\d]*)", out)
+            if m:
+                rocm_version = m.group(1)
         except Exception:
             pass
 
