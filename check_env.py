@@ -122,6 +122,36 @@ def main() -> None:
     record("torch.cuda.is_available()", cuda_available, str(cuda_available))
 
     # ------------------------------------------------------------------
+    # Check 6 – GPU compute sanity (1 GB tensor + matmul)
+    # ------------------------------------------------------------------
+    try:
+        import torch as _torch  # noqa: PLC0415, F811
+
+        if not _torch.cuda.is_available():
+            record("GPU compute sanity", False, "torch.cuda.is_available() is False — skipped")
+        else:
+            try:
+                # Allocate a 1 GB tensor: 256 * 1024 * 1024 * 4 bytes = 1 GB
+                big = _torch.empty(256, 1024, 1024, dtype=_torch.float32, device="cuda")
+
+                # Two smaller square matrices for matmul
+                a = _torch.rand(1024, 1024, dtype=_torch.float32, device="cuda")
+                b = _torch.rand(1024, 1024, dtype=_torch.float32, device="cuda")
+                c = _torch.matmul(a, b)
+
+                finite = _torch.isfinite(c).all().item()
+
+                del big, a, b, c
+                _torch.cuda.empty_cache()
+
+                record("GPU compute sanity", finite,
+                       "1 GB alloc + matmul finite" if finite else "matmul produced non-finite values")
+            except Exception as exc:
+                record("GPU compute sanity", False, str(exc))
+    except ImportError:
+        record("GPU compute sanity", False, "torch not installed")
+
+    # ------------------------------------------------------------------
     # Summary
     # ------------------------------------------------------------------
     total = len(results)
