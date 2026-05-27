@@ -22,13 +22,11 @@ def tensor_to_frames(video_tensor: torch.Tensor) -> list[Image.Image]:
     """
     t = video_tensor.detach().cpu().float()
 
-    # (B, C, T, H, W) → drop batch dim → (C, T, H, W)
-    if t.ndim == 5:
+    if t.ndim == 5:           # (B, C, T, H, W) → drop batch dim
         t = t[0]
 
     if t.ndim == 4:
-        # Leading dim ∈ {1,3,4} → channels-first (C, T, H, W) → (T, H, W, C)
-        if t.shape[0] in (1, 3, 4):
+        if t.shape[0] in (1, 3, 4):  # channels-first (C, T, H, W) → (T, H, W, C)
             t = t.permute(1, 2, 3, 0)
         # else already (T, H, W, C)
 
@@ -38,7 +36,6 @@ def tensor_to_frames(video_tensor: torch.Tensor) -> list[Image.Image]:
             f"Expected exactly {_REQUIRED_FRAMES} frames, got {num_frames}."
         )
 
-    # Denormalise: [-1, 1] → [0, 255] uint8
     arr: np.ndarray = np.clip((t.numpy() + 1.0) * 127.5, 0, 255).astype(np.uint8)
     return [Image.fromarray(arr[i]) for i in range(num_frames)]
 
@@ -48,7 +45,7 @@ def save_as_mp4(
     output_path: Union[str, Path],
     fps: int = 5,
 ) -> bool:
-    """Save *frames* as MP4 via ``imageio`` + ffmpeg.
+    """Save *frames* as MP4 via ``imageio`` with the ffmpeg backend.
 
     Returns ``True`` on success, ``False`` if imageio or ffmpeg is unavailable.
     """
@@ -58,14 +55,10 @@ def save_as_mp4(
         return False
 
     try:
-        frame_arrays = [np.array(f) for f in frames]
-        imageio.mimwrite(
-            str(output_path),
-            frame_arrays,
-            fps=fps,
-            codec="libx264",
-            quality=8,
-        )
+        writer = imageio.get_writer(str(output_path), plugin="ffmpeg", fps=fps)
+        for frame in frames:
+            writer.append_data(np.array(frame))
+        writer.close()
         return True
     except Exception:  # noqa: BLE001 – ffmpeg missing or write error
         return False
@@ -77,7 +70,6 @@ def save_as_gif(
     fps: int = 5,
 ) -> bool:
     """Save *frames* as an animated GIF using PIL. Returns ``True`` on success."""
-    # Convert to palette mode – required for reliable multi-frame GIF in PIL 9+.
     palette_frames = [f.convert("P") for f in frames]
     palette_frames[0].save(
         str(output_path),
@@ -128,13 +120,11 @@ def save_video(
     # Re-read to verify frame count.
     if final_path.suffix == ".gif":
         with Image.open(final_path) as img:
-            # ImageSequence is more reliable than n_frames for multi-frame GIFs.
-            saved_frames = getattr(img, "n_frames", 1)
+            saved_frames = img.n_frames
     else:
         try:
             import imageio  # type: ignore
-
-            reader = imageio.get_reader(str(final_path))
+            reader = imageio.get_reader(str(final_path), plugin="ffmpeg")
             saved_frames = sum(1 for _ in reader)
             reader.close()
         except Exception:  # noqa: BLE001
