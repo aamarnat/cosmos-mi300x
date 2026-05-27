@@ -72,6 +72,56 @@ def main() -> None:
     record("ROCm version", rocm_version is not None, rocm_version or "not detected")
 
     # ------------------------------------------------------------------
+    # Check 4 – GPU name, VRAM, driver version
+    # ------------------------------------------------------------------
+    try:
+        import torch as _torch  # noqa: PLC0415
+
+        if not _torch.cuda.is_available():
+            raise RuntimeError("no CUDA/ROCm device visible")
+
+        props = _torch.cuda.get_device_properties(0)
+        gpu_name = props.name
+        vram_gb = round(props.total_memory / 1024 ** 3, 1)
+
+        driver_version = "unknown"
+        try:
+            smi_out = subprocess.check_output(
+                ["rocm-smi", "--showdriverversion"],
+                text=True,
+                stderr=subprocess.STDOUT,
+            )
+            dm = re.search(r"Driver version:\s*(\S+)", smi_out, re.IGNORECASE)
+            if dm:
+                driver_version = dm.group(1)
+            else:
+                dm = re.search(r"(\d[\d.]+)", smi_out)
+                if dm:
+                    driver_version = dm.group(1)
+        except Exception:
+            pass
+
+        record(
+            "GPU info",
+            True,
+            f"{gpu_name}, {vram_gb} GB, driver: {driver_version}",
+        )
+    except Exception as exc:
+        record("GPU info", False, str(exc))
+
+    # ------------------------------------------------------------------
+    # Check 5 – torch.cuda.is_available()
+    # ------------------------------------------------------------------
+    try:
+        import torch as _torch  # noqa: PLC0415, F811
+
+        cuda_available = _torch.cuda.is_available()
+    except ImportError:
+        cuda_available = False
+
+    record("torch.cuda.is_available()", cuda_available, str(cuda_available))
+
+    # ------------------------------------------------------------------
     # Summary
     # ------------------------------------------------------------------
     total = len(results)
