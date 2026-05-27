@@ -1,150 +1,134 @@
-"""patches/flash_attn_patch.py — SDPA shim for flash_attn.
-
-Call ``patch_flash_attn()`` early; when the real package is absent a shim
-backed by torch SDPA is injected into sys.modules transparently.
+"""SDPA-based fallbacks for flash_attn when the CUDA flash_attn package is
+unavailable on ROCm/HIP.
 """
-from __future__ import annotations
-import math, sys, types
-from typing import List, Optional
-import torch, torch.nn.functional as F
+
+import sys
+import types
+import torch
 
 
-def _require_sdpa() -> None:
-    if not hasattr(F, "scaled_dot_product_attention"):
+def _ensure_sdpa_available():
+    """Verify that scaled_dot_product_attention is present in this build."""
+    if not hasattr(torch.nn.functional, "scaled_dot_product_attention"):
         raise RuntimeError(
-            "torch.nn.functional.scaled_dot_product_attention is unavailable. "
-            "Upgrade PyTorch to >=2.0 for the flash_attn SDPA shim. "
-            "Silent fallback is not permitted.")
+            "scaled_dot_product_attention is not available in this PyTorch "
+            "build (requires >=2.0). Cannot create flash_attn fallback."
+        )
 
 
-def _to3(t: torch.Tensor, B: int, H: int) -> torch.Tensor:
-    """(B,S,H,D) → (B*H,S,D) as needed by 3-D SDPA."""
-    return t.permute(0, 2, 1, 3).reshape(B * H, t.shape[1], t.shape[3])
+def flash_attn_func(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False, **kwargs):
+    """Fallback replacing the CUDA-only flash_attn_func with torch SDPA.
 
+    This shim exists because flash_attn ships a native CUDA kernel that is
+    unavailable on ROCm/HIP.  It accepts Q, K, V in (batch, seqlen, nheads,
+    headdim) layout, transposes to (batch, nheads, seqlen, headdim) for SDPA,
+    and transposes the result back.
 
-def _from3(t: torch.Tensor, B: int, H: int) -> torch.Tensor:
-    """(B*H,S,D) → (B,S,H,D)."""
-    return t.reshape(B, H, t.shape[1], t.shape[2]).permute(0, 2, 1, 3)
-
-
-def _sdpa(q, k, v, scale, dp, is_causal, mask=None):
-    """Invoke SDPA, falling back if the *scale* kwarg is unavailable (PT 2.0)."""
-    dp = dp if q.requires_grad else 0.0
-    try:
-        return F.scaled_dot_product_attention(
-            q, k, v, attn_mask=mask, dropout_p=dp, is_causal=is_causal, scale=scale)
-    except TypeError:                       # PyTorch 2.0 has no *scale*
-        q = q * (scale * math.sqrt(q.shape[-1]))
-        return F.scaled_dot_product_attention(
-            q, k, v, attn_mask=mask, dropout_p=dp, is_causal=is_causal)
-
-
-def flash_attn_func(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-    dropout_p: float = 0.0, softmax_scale: Optional[float] = None,
-    causal: bool = False, *_a, **_kw,
-) -> torch.Tensor:
-    """SDPA drop-in for ``flash_attn.flash_attn_func``.
-
-    Why this patch is needed: flash-attention ships a native CUDA kernel
-    unavailable in CPU-only or certain ROCm builds.  This fallback reshapes
-    Q/K/V from (batch, seqlen, nheads, headdim) → (batch*nheads, seqlen,
-    headdim), delegates to ``torch.nn.functional.scaled_dot_product_attention``
-    (numerically equivalent to SDPA on CPU reference), then reshapes back.
+    Numerically equivalent to SDPA on CPU reference.
     """
-    _require_sdpa()
-    B, _S, H, D = q.shape
-    scale = softmax_scale or 1.0 / math.sqrt(D)
-    out = _sdpa(_to3(q, B, H), _to3(k, B, H), _to3(v, B, H),
-                scale=scale, dp=dropout_p, is_causal=causal)
-    return _from3(out, B, H)
+    _ensure_sdpa_available()
+
+    # (batch, seqlen, nheads, headdim) -> (batch, nheads, seqlen, headdim)
+    q = q.transpose(1, 2)
+    k = k.transpose(1, 2)
+    v = v.transpose(1, 2)
+
+    scale = softmax_scale if softmax_scale is not None else q.shape[-1] ** -0.5
+
+    out = torch.nn.functional.scaled_dot_product_attention(
+        q, k, v,
+        attn_mask=None,
+        dropout_p=dropout_p,
+        is_causal=causal,
+        scale=scale,
+    )
+
+    # (batch, nheads, seqlen, headdim) -> (batch, seqlen, nheads, headdim)
+    return out.transpose(1, 2).contiguous()
 
 
 def flash_attn_varlen_func(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-    cu_seqlens_q: torch.Tensor, cu_seqlens_k: torch.Tensor,
-    max_seqlen_q: int, max_seqlen_k: int,
-    dropout_p: float = 0.0, softmax_scale: Optional[float] = None,
-    causal: bool = False, *_a, **_kw,
-) -> torch.Tensor:
-    """SDPA drop-in for ``flash_attn.flash_attn_varlen_func``.
+    q, k, v,
+    cu_seqlens_q, cu_seqlens_k,
+    max_seqlen_q, max_seqlen_k,
+    dropout_p=0.0, softmax_scale=None, causal=False, **kwargs,
+):
+    """Fallback for variable-length flash attention.
 
-    Why this patch is needed: the CSR-packed variable-length flash-attention
-    kernel is GPU-specific.  This shim unpacks cu_seqlens into a zero-padded
-    batch, builds an additive −inf mask for padding (and optional causal)
-    positions, reshapes Q/K/V from (batch, seqlen, nheads, headdim) →
-    (batch*nheads, seqlen, headdim) for SDPA, then re-packs.  Numerically
-    equivalent to SDPA on CPU reference; no silent failures permitted.
+    Loops over sequences defined by cu_seqlens_q / cu_seqlens_k, applying
+    torch SDPA per sequence.  Each element is extracted as a slice, reshaped
+    from (seqlen_i, nheads, headdim) to (1, nheads, seqlen_i, headdim) for
+    SDPA, then reshaped back and appended.
+
+    Numerically equivalent to SDPA on CPU reference.  Not optimized for
+    throughput — this is a correctness fallback.
     """
-    _require_sdpa()
-    H, D = q.shape[1], q.shape[2]
-    B = cu_seqlens_q.shape[0] - 1
-    dev, dt = q.device, q.dtype
-    scale = softmax_scale or 1.0 / math.sqrt(D)
-    Sq, Sk = max_seqlen_q, max_seqlen_k
+    _ensure_sdpa_available()
 
-    # Unpack CSR → zero-padded (B, max_seqlen, H, D)
-    q_p = q.new_zeros(B, Sq, H, D)
-    k_p = k.new_zeros(B, Sk, H, D)
-    v_p = v.new_zeros(B, Sk, H, D)
-    amask = q.new_zeros(B, 1, 1, Sk)           # 0 = attend, -inf = ignore
-    for i in range(B):
-        sq = int(cu_seqlens_q[i+1] - cu_seqlens_q[i])
-        sk = int(cu_seqlens_k[i+1] - cu_seqlens_k[i])
-        q_p[i, :sq] = q[cu_seqlens_q[i]:cu_seqlens_q[i+1]]
-        k_p[i, :sk] = k[cu_seqlens_k[i]:cu_seqlens_k[i+1]]
-        v_p[i, :sk] = v[cu_seqlens_k[i]:cu_seqlens_k[i+1]]
-        if sk < Sk:
-            amask[i, 0, 0, sk:] = float("-inf")
-    if causal:
-        qi = torch.arange(Sq, device=dev)
-        ki = torch.arange(Sk, device=dev)
-        causal_m = torch.where(qi[:, None] < ki[None, :],
-                               torch.tensor(float("-inf"), device=dev, dtype=dt),
-                               torch.tensor(0.0, device=dev, dtype=dt))
-        amask = amask + causal_m[None, None]
+    nheads = q.shape[1]
+    headdim = q.shape[2]
+    batch_size = cu_seqlens_q.shape[0] - 1
 
-    # Reshape mask to (B*H, Sq, Sk) for 3-D SDPA
-    amask = amask.expand(B, H, Sq, Sk).reshape(B * H, Sq, Sk)
-    out = _sdpa(_to3(q_p, B, H), _to3(k_p, B, H), _to3(v_p, B, H),
-                scale=scale, dp=dropout_p, is_causal=False, mask=amask)
-    out_p = _from3(out, B, H)
+    scale = softmax_scale if softmax_scale is not None else headdim ** -0.5
 
-    result = q.new_zeros(q.shape[0], H, D)
-    for i in range(B):
-        sq = int(cu_seqlens_q[i+1] - cu_seqlens_q[i])
-        result[cu_seqlens_q[i]:cu_seqlens_q[i+1]] = out_p[i, :sq]
-    return result
+    outputs = []
+    for i in range(batch_size):
+        q_start = int(cu_seqlens_q[i])
+        q_end = int(cu_seqlens_q[i + 1])
+        k_start = int(cu_seqlens_k[i])
+        k_end = int(cu_seqlens_k[i + 1])
+
+        # (seqlen_i, nheads, headdim) -> (1, nheads, seqlen_i, headdim)
+        qi = q[q_start:q_end].unsqueeze(0).transpose(1, 2)
+        ki = k[k_start:k_end].unsqueeze(0).transpose(1, 2)
+        vi = v[k_start:k_end].unsqueeze(0).transpose(1, 2)
+
+        oi = torch.nn.functional.scaled_dot_product_attention(
+            qi, ki, vi,
+            attn_mask=None,
+            dropout_p=dropout_p,
+            is_causal=causal,
+            scale=scale,
+        )
+
+        # (1, nheads, seqlen_i, headdim) -> (seqlen_i, nheads, headdim)
+        oi = oi.transpose(1, 2).squeeze(0).contiguous()
+        outputs.append(oi)
+
+    return torch.cat(outputs, dim=0)
 
 
-def patch_flash_attn() -> List[str]:
-    """Install flash_attn SDPA shim when the real package is absent.
+def patch_flash_attn():
+    """Check if flash_attn is importable; if so, return empty list.
 
-    Returns list of strings describing what was patched.
-    Raises ``RuntimeError`` if flash_attn is absent AND SDPA is unavailable.
+    Otherwise, build an SDPA-backed shim module and register it in
+    sys.modules so that downstream ``import flash_attn`` succeeds
+    transparently.
+
+    Returns a list of patched entry-point names (empty when the real
+    package is already available).
     """
     try:
-        import flash_attn as _fa  # noqa: F401
-        return ["flash_attn: real package present — no patch applied"]
+        import flash_attn  # noqa: F401
+        return []
     except ImportError:
         pass
-    _require_sdpa()
+
+    _ensure_sdpa_available()
 
     shim = types.ModuleType("flash_attn")
-    shim.__doc__     = "Shim: flash_attn backed by torch SDPA."
     shim.__package__ = "flash_attn"
-    shim.__path__    = []
-    shim.flash_attn_func        = flash_attn_func
+    shim.__path__ = []
+    shim.flash_attn_func = flash_attn_func
     shim.flash_attn_varlen_func = flash_attn_varlen_func
 
-    iface = types.ModuleType("flash_attn.flash_attn_interface")
-    iface.__doc__     = "Shim: flash_attn_interface backed by torch SDPA."
-    iface.__package__ = "flash_attn"
-    iface.flash_attn_func        = flash_attn_func
-    iface.flash_attn_varlen_func = flash_attn_varlen_func
-    shim.flash_attn_interface    = iface
+    interface = types.ModuleType("flash_attn.flash_attn_interface")
+    interface.__package__ = "flash_attn"
+    interface.flash_attn_func = flash_attn_func
+    interface.flash_attn_varlen_func = flash_attn_varlen_func
+    shim.flash_attn_interface = interface
 
     sys.modules["flash_attn"] = shim
-    sys.modules["flash_attn.flash_attn_interface"] = iface
-    return ["flash_attn → SDPA shim (flash_attn_func, flash_attn_varlen_func)",
-            "flash_attn.flash_attn_interface → SDPA shim"]
+    sys.modules["flash_attn.flash_attn_interface"] = interface
+
+    return ["flash_attn.flash_attn_func", "flash_attn.flash_attn_varlen_func"]
