@@ -1,132 +1,147 @@
 #!/usr/bin/env python3
-"""audit_deps.py — ROCm/MI300X dependency auditor for Cosmos.
-Self-contained: list hardcoded to match requirements_rocm.txt.
-Usage : python audit_deps.py
-Exit  : 0 = all OK, 1 = any missing or incompatible.
+"""audit_deps.py — Verify ROCm/MI300X Python dependencies for Cosmos.
+
+Checks every package from requirements_rocm.txt (hardcoded), reports
+per-package status, and exits 0 only when all packages pass.
 """
+
 import importlib
 import sys
 
-# (import_name, display_name, extra_check_key | None)
+# (import_name, pip_name, expected_version_prefix)
+# Version prefix matched with startswith so "2.4.0" matches "2.4.0+rocm6.1".
 PACKAGES = [
     # Section 1 — PyTorch stack
-    ("torch",            "torch",             "torch_rocm"),
-    ("torchvision",      "torchvision",       None),
-    ("torchaudio",       "torchaudio",        None),
-    # Section 2 — Attention / kernel acceleration
-    ("flash_attn",       "flash-attn",        "flash_attn_rocm"),
-    ("apex",             "apex",              None),
-    # Section 3 — Megatron / NeMo stack
-    ("megatron",         "megatron-core",     None),
-    ("nemo_run",         "NeMo-Run",          None),
-    ("megatron.energon", "megatron-energon",  None),
-    # Section 4 — Core Cosmos Python deps
-    ("einops",           "einops",            None),
-    ("einx",             "einx",              None),
-    ("huggingface_hub",  "huggingface-hub",   None),
-    ("transformers",     "transformers",      None),
-    ("peft",             "peft",              None),
-    ("sentencepiece",    "sentencepiece",     None),
-    ("safetensors",      "safetensors",       None),
-    # Section 5 — Media / I-O deps
-    ("av",               "av",                None),
-    ("imageio",          "imageio",           None),
-    ("mediapy",          "mediapy",           None),
-    ("moviepy",          "moviepy",           None),
-    # Section 6 — Utility / infrastructure deps
-    ("hydra",            "hydra-core",        None),
-    ("iopath",           "iopath",            None),
-    ("loguru",           "loguru",            None),
-    ("nltk",             "nltk",              None),
-    ("PIL",              "pillow",            None),
-    ("termcolor",        "termcolor",         None),
-    ("better_profanity", "better-profanity",  None),
-    ("retinaface",       "pytorch-retinaface",None),
+    ("torch",            "torch",              "2.4.0"),
+    ("torchvision",      "torchvision",        "0.19.0"),
+    ("torchaudio",       "torchaudio",         "2.4.0"),
+    # Section 2 — Attention / kernels
+    ("flash_attn",       "flash-attn",         "2.6.3"),
+    ("apex",             "apex",               "0.1"),
+    # Section 3 — Megatron / NeMo
+    ("megatron.core",    "megatron-core",      "0.8.0"),
+    ("nemo_run",         "NeMo-Run",           "0.1.0"),
+    ("megatron.energon", "megatron-energon",   "4.0.0"),
+    # Section 4 — Core Cosmos deps
+    ("einops",           "einops",             "0.7.0"),
+    ("einx",             "einx",               "0.1.3"),
+    ("huggingface_hub",  "huggingface-hub",    "0.26.2"),
+    ("transformers",     "transformers",       "4.48.0"),
+    ("peft",             "peft",               "0.14.0"),
+    ("sentencepiece",    "sentencepiece",      "0.2.0"),
+    ("safetensors",      "safetensors",        "0.4.5"),
+    # Section 5 — Media / IO
+    ("av",               "av",                 "13.1.0"),
+    ("imageio",          "imageio",            "2.36.1"),
+    ("mediapy",          "mediapy",            "1.2.3"),
+    ("moviepy",          "moviepy",            "1.0.3"),
+    # Section 6 — Utilities
+    ("hydra",            "hydra-core",         "1.3.2"),
+    ("iopath",           "iopath",             "0.1.10"),
+    ("loguru",           "loguru",             "0.7.2"),
+    ("nltk",             "nltk",               "3.9.1"),
+    ("PIL",              "pillow",             "11.1.0"),
+    ("termcolor",        "termcolor",          "2.5.0"),
+    ("better_profanity", "better-profanity",   "0.7.0"),
+    ("retinaface",       "pytorch-retinaface", "0.0.1"),
 ]
 
 
+def _get_version(mod, pip_name):
+    """Return the installed version string, or None."""
+    for attr in ("__version__", "VERSION", "version"):
+        v = getattr(mod, attr, None)
+        if isinstance(v, str):
+            return v
+    # Fall back to importlib.metadata
+    try:
+        from importlib.metadata import version as meta_version
+        return meta_version(pip_name)
+    except Exception:
+        return None
+
+
 def _check_torch_rocm(mod):
-    """Confirm this torch wheel is a ROCm build, not a CUDA build."""
-    hip_ver  = getattr(mod.version, "hip",  None)
-    cuda_ver = getattr(mod.version, "cuda", None)
-    if hip_ver:
-        return True, f"ROCm/HIP {hip_ver}"
-    if cuda_ver:
-        return False, f"CUDA build detected (cuda={cuda_ver}), ROCm required"
+    """Return (ok, reason) for the torch ROCm-vs-CUDA check."""
+    hip = getattr(mod, "version", None) and getattr(mod.version, "hip", None)
+    cuda = getattr(mod, "version", None) and getattr(mod.version, "cuda", None)
+    if hip:
+        return True, None
+    if cuda:
+        return False, "CUDA build detected, ROCm required"
     return False, "neither torch.version.hip nor torch.version.cuda is set"
 
 
 def _check_flash_attn_rocm(mod):
-    """Confirm flash-attn is the ROCm fork, not the upstream CUDA wheel."""
-    # ROCm fork may expose flash_attn.is_rocm = True
-    if getattr(mod, "is_rocm", None) is True:
-        return True, "ROCm variant confirmed via flash_attn.is_rocm"
-    # ROCm fork wheels carry a '+rocm' suffix in __version__
-    ver = getattr(mod, "__version__", "")
-    if "rocm" in ver.lower():
-        return True, f"ROCm variant inferred from version tag ({ver})"
-    # Check compiled extension path for 'hip'/'rocm' markers
+    """Return (ok, reason) for flash-attn ROCm variant check."""
     try:
-        import flash_attn._C as _C  # existence + path check
-        src = getattr(_C, "__file__", "") or ""
-        if "rocm" in src.lower() or "hip" in src.lower():
-            return True, "ROCm variant confirmed via extension path"
+        import torch
+        hip = getattr(torch, "version", None) and getattr(torch.version, "hip", None)
+        if not hip:
+            return False, "torch is not a ROCm build; flash-attn ROCm variant unlikely"
     except ImportError:
-        pass
-    return False, (
-        f"ROCm variant not confirmed (version={ver!r}); "
-        "install the ROCm/flash-attention fork"
-    )
+        return False, "torch not installed; cannot verify flash-attn backend"
+    try:  # if the interface submodule loads, the build matches the runtime
+        importlib.import_module("flash_attn.flash_attn_interface")
+        return True, None
+    except Exception as exc:
+        return False, f"flash_attn_interface import failed: {exc}"
 
 
-EXTRA_CHECKS = {
-    "torch_rocm":      _check_torch_rocm,
-    "flash_attn_rocm": _check_flash_attn_rocm,
-}
+def main():
+    ok_count = 0
+    missing_count = 0
+    incompat_count = 0
+    total = len(PACKAGES)
 
-
-def _version(mod):
-    for attr in ("__version__", "version"):
-        val = getattr(mod, attr, None)
-        if isinstance(val, str):
-            return val
-    return "unknown"
-
-
-def audit():
-    ok = missing = bad = 0
-
-    for import_name, display_name, check_key in PACKAGES:
+    for import_name, pip_name, expected_ver in PACKAGES:
         try:
             mod = importlib.import_module(import_name)
         except ImportError:
-            print(f"[MISSING]       {display_name}")
-            missing += 1
-            continue
-        except Exception as exc:
-            print(f"[INCOMPATIBLE]  {display_name} ({exc})")
-            bad += 1
+            print(f"[MISSING]       {pip_name}")
+            missing_count += 1
             continue
 
-        ver = _version(mod)
+        version = _get_version(mod, pip_name)
 
-        if check_key:
-            compatible, reason = EXTRA_CHECKS[check_key](mod)
-            if compatible:
-                print(f"[OK]            {display_name} ({ver}, {reason})")
-                ok += 1
-            else:
-                print(f"[INCOMPATIBLE]  {display_name} — {reason}")
-                bad += 1
-        else:
-            print(f"[OK]            {display_name} ({ver})")
-            ok += 1
+        # ── Special compatibility checks ────────────────────────────────
+        if pip_name == "torch":
+            rocm_ok, reason = _check_torch_rocm(mod)
+            if not rocm_ok:
+                print(f"[INCOMPATIBLE]  {pip_name} — {reason}")
+                incompat_count += 1
+                continue
 
-    total = ok + missing + bad
+        if pip_name == "flash-attn":
+            rocm_ok, reason = _check_flash_attn_rocm(mod)
+            if not rocm_ok:
+                print(f"[INCOMPATIBLE]  {pip_name} — {reason}")
+                incompat_count += 1
+                continue
+
+        # ── Version prefix check ────────────────────────────────────────
+        if expected_ver and version and not version.startswith(expected_ver):
+            print(
+                f"[INCOMPATIBLE]  {pip_name} — "
+                f"expected {expected_ver}.*, got {version}"
+            )
+            incompat_count += 1
+            continue
+
+        ver_str = f" ({version})" if version else ""
+        print(f"[OK]            {pip_name}{ver_str}")
+        ok_count += 1
+
+    # ── Summary ─────────────────────────────────────────────────────────
     print()
-    print(f"Summary: {ok}/{total} packages OK, {missing} missing, {bad} incompatible.")
-    return missing == 0 and bad == 0
+    print(
+        f"{ok_count}/{total} packages OK, "
+        f"{missing_count} missing, "
+        f"{incompat_count} incompatible"
+    )
+
+    return 0 if ok_count == total else 1
 
 
 if __name__ == "__main__":
-    sys.exit(0 if audit() else 1)
+    sys.exit(main())
