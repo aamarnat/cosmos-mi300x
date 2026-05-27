@@ -2,8 +2,7 @@
 
 import sys
 import os
-import subprocess
-import re
+import json
 
 
 # ---------------------------------------------------------------------------
@@ -22,7 +21,7 @@ def get_driver_version() -> str:
 
 def print_report(info: dict) -> None:
     """Print a structured environment report to stdout."""
-    print("[placeholder] print_report not yet implemented — info collected:", info)
+    print(json.dumps(info, indent=2))
 
 
 # ---------------------------------------------------------------------------
