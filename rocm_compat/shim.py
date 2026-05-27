@@ -22,7 +22,11 @@ def _warn(op: str, fallback: str) -> None:
 
 
 def _patch_cuda_aliases() -> None:
-    """Verify that the ROCm/HIP backend is visible through the CUDA API."""
+    """Verify that the ROCm/HIP backend is visible through the CUDA API.
+
+    # Why: ROCm exposes HIP through the CUDA API surface; Cosmos code that calls
+    # torch.cuda.* will work unchanged, but we log a clear diagnostic if it isn't ready.
+    """
     import torch
 
     # ROCm exposes itself through the CUDA API; this check confirms the HIP backend is active.
