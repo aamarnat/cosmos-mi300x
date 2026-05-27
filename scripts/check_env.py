@@ -36,6 +36,7 @@ def get_rocm_version() -> str:
             ["rocminfo"],
             capture_output=True,
             text=True,
+            timeout=10,
         )
         for line in result.stdout.splitlines():
             # Match lines such as:
@@ -44,7 +45,7 @@ def get_rocm_version() -> str:
             match = re.search(r"(?:Runtime Version|ROCM-SMI version)[:\s]+(\S+)", line)
             if match:
                 return match.group(1)
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         pass
 
     return "unknown"
@@ -60,7 +61,8 @@ def get_driver_version() -> str:
     """
     # --- Attempt 1: kernel module sysfs ---
     try:
-        sysfs_path = os.path.join("/sys", "module", "amdgpu", "version")
+        sysfs_root = os.environ.get("SYSFS_ROOT", "/sys")
+        sysfs_path = os.path.join(sysfs_root, "module", "amdgpu", "version")
         with open(sysfs_path, "r") as fh:
             contents = fh.read().strip()
         if contents:
@@ -74,6 +76,7 @@ def get_driver_version() -> str:
             ["rocm-smi", "--showdriverversion"],
             capture_output=True,
             text=True,
+            timeout=10,
         )
         # rocm-smi output typically looks like:
         #   "Driver version          : 5.18.13"
@@ -81,7 +84,7 @@ def get_driver_version() -> str:
         match = re.search(r"(\d[\d.\-]+)", result.stdout)
         if match:
             return match.group(1)
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         pass
 
     return "unknown"
