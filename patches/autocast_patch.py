@@ -1,3 +1,11 @@
+"""ROCm-safe monkey-patch for torch.cuda.amp.autocast.
+
+One shim file, one concern: intercept autocast.__init__ on ROCm builds so
+that device_type='cuda' is explicitly logged rather than silently accepted
+by the HIP runtime.  All arguments are forwarded without mutation, preserving
+numerical equivalence with the unpatched path.
+"""
+
 import logging
 import torch
 
@@ -5,12 +13,12 @@ logger = logging.getLogger(__name__)
 _original_init = None          # Will hold saved reference; starts as None
 
 
-def _is_rocm():
+def _is_rocm() -> bool:
     """Return True when running on a ROCm/HIP build of PyTorch."""
     return hasattr(torch.version, "hip") and torch.version.hip is not None
 
 
-def patch_autocast_device_type():
+def patch_autocast_device_type() -> list:
     """Patch torch.cuda.amp.autocast.__init__ to add a ROCm device_type guard.
 
     Needed because ROCm's HIP runtime silently accepts device_type='cuda';
@@ -49,7 +57,7 @@ def patch_autocast_device_type():
     return ["Patched torch.cuda.amp.autocast.__init__ with ROCm device_type guard"]
 
 
-def unpatch_autocast_device_type():
+def unpatch_autocast_device_type() -> list:
     """Restore the original autocast.__init__, undoing the ROCm guard patch."""
     global _original_init
 
