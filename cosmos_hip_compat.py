@@ -49,8 +49,12 @@ def safe_autocast(dtype: torch.dtype = torch.float16, enabled: bool = True):
         with torch.amp.autocast('cuda', dtype=dtype, enabled=enabled):
             yield
         return
-    except (AttributeError, RuntimeError):
-        pass
+    except (AttributeError, RuntimeError) as exc:
+        logger.debug(
+            'cosmos_hip_compat: torch.amp.autocast failed (%s: %s); '
+            'trying legacy API next.',
+            type(exc).__name__, exc,
+        )
 
     # --- attempt 2: legacy cuda.amp API ---
     try:
@@ -75,7 +79,8 @@ def safe_autocast(dtype: torch.dtype = torch.float16, enabled: bool = True):
 def _patch_autocast() -> None:
     """Verify ``safe_autocast`` is importable/callable and register the patch."""
     # Confirm that the symbol is present in this module and is callable.
-    assert callable(safe_autocast), "safe_autocast must be callable"
+    if not callable(safe_autocast):
+        raise RuntimeError("safe_autocast must be callable")
     if 'safe_autocast' not in _applied_patches:
         _applied_patches.append('safe_autocast')
 
