@@ -29,7 +29,6 @@ def check_python_and_os():
     print(f"Hostname        : {platform.node()}")
     return None
 
-
 def check_pytorch():
     """Check PyTorch installation, version, and CUDA/ROCm availability."""
     print_section("PyTorch Information")
@@ -54,9 +53,7 @@ def check_pytorch():
         )
         ERRORS.append(msg)
 
-
 # --- sections below will be appended ---
-
 
 def check_rocm_version():
     """Check and print the ROCm stack version.
@@ -130,3 +127,24 @@ def check_driver_version():
         print("[WARN] Could not determine amdgpu driver version")
     except (OSError, FileNotFoundError, subprocess.SubprocessError):
         print("[WARN] Could not determine amdgpu driver version")
+
+
+def main():
+    """Run every check and exit non-zero if any critical error was recorded."""
+    check_python_and_os()
+    check_pytorch()
+    check_rocm_version()
+    check_driver_version()
+
+    if ERRORS:
+        print_section("Summary — CRITICAL errors detected")
+        for err in ERRORS:
+            print(f"  • {err}")
+        sys.exit(1)
+    else:
+        print_section("All checks passed")
+        print("No critical issues detected.")
+
+
+if __name__ == "__main__":
+    main()
