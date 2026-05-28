@@ -36,7 +36,67 @@ def parse_args() -> argparse.Namespace:
 # Stage stubs — filled in by subsequent subtasks.
 def stage_model_loading(args, dtype):            pass  # noqa: E704
 def stage_preprocessing(args):                   pass  # noqa: E704
-def stage_denoising(args, model, input_tensor):  pass  # noqa: E704
+def stage_denoising(args, pipeline, input_tensor):
+    """Run the Cosmos denoising/generation stage and record per-step timings.
+
+    Tries three calling conventions in order:
+      1. ``pipeline.generate(image=..., num_frames=...)`` — explicit generate().
+      2. ``pipeline(image=..., num_frames=...)``          — __call__ / diffusers style.
+      3. Bare ``pipeline(input_tensor)``                  — fallback positional.
+
+    If the chosen convention accepts a ``callback`` keyword the function wires
+    in a lightweight step-timing hook; otherwise the whole call is timed as one
+    block.  Either way ``timings['denoising_s']`` is set and the raw pipeline
+    output is returned without any file I/O.
+    """
+    import inspect
+
+    step_times: list[float] = []
+    _step_t0: list[float] = []   # one-element mutable cell for closure
+
+    def _step_callback(step: int, *_args, **_kwargs) -> None:
+        """Record wall-clock time at the end of each denoising step."""
+        now = time.perf_counter()
+        if _step_t0:
+            step_times.append(now - _step_t0[0])
+            print(f"  denoising step {step:>3d}: {step_times[-1]:.3f}s")
+        _step_t0[:] = [now]
+
+    def _call_with_optional_callback(fn, **kwargs):
+        """Inject callback only when the callable's signature accepts it."""
+        sig = inspect.signature(fn)
+        if "callback" in sig.parameters or "callback_on_step_end" in sig.parameters:
+            key = ("callback_on_step_end"
+                   if "callback_on_step_end" in sig.parameters else "callback")
+            kwargs[key] = _step_callback
+            _step_t0[:] = [time.perf_counter()]   # prime the first step stamp
+        return fn(**kwargs)
+
+    common_kwargs = dict(num_frames=args.num_frames)
+    if input_tensor is not None:
+        common_kwargs["image"] = input_tensor
+
+    t0 = time.perf_counter()
+
+    # --- try generate() first, then __call__, then bare positional fallback ---
+    if hasattr(pipeline, "generate") and callable(pipeline.generate):
+        try:
+            output = _call_with_optional_callback(pipeline.generate, **common_kwargs)
+        except TypeError:
+            output = pipeline.generate(input_tensor)
+    else:
+        try:
+            output = _call_with_optional_callback(pipeline, **common_kwargs)
+        except TypeError:
+            output = pipeline(input_tensor)
+
+    t1 = time.perf_counter()
+    timings["denoising_s"] = t1 - t0
+    if step_times:
+        timings["denoising_per_step_s"] = step_times
+    return output
+
+
 def stage_postprocessing(args, frames):          pass  # noqa: E704
 def save_timings(timings_dict, args):            pass  # noqa: E704
 def print_summary(timings_dict):                 pass  # noqa: E704
