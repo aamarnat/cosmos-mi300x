@@ -1,7 +1,11 @@
 """stage_preprocess.py — Pipeline stage: input preprocessing.
 
-Load a .pt tensor, cast to requested dtype, move to device, and normalise
-shape to 5-D (B, C, T, H, W).  No timing — callers handle that.
+Load a .pt tensor, cast to the requested dtype, move to device, and
+normalise shape to 5-D (B, C, T, H, W).
+
+The public function ``preprocess_input`` contains **no** timing logic;
+timing is the caller's responsibility (see the ``__main__`` block for an
+example that follows team GPU-synced timing rules).
 """
 from __future__ import annotations
 
@@ -20,54 +24,79 @@ PRECISION_MAP: dict[str, torch.dtype] = {
 
 
 def preprocess_input(
-    input_path: str, dtype: torch.dtype = torch.float16, device: str = "cuda:0",
+    input_path: str,
+    dtype: torch.dtype = torch.float16,
+    device: str = "cuda:0",
 ) -> torch.Tensor:
-    """Load, cast, move, and shape-validate a .pt tensor to 5-D (B,C,T,H,W)."""
+    """Load, cast, move, and shape-validate a .pt tensor to 5-D (B,C,T,H,W).
+
+    Args:
+        input_path: Filesystem path to a ``.pt`` file.
+        dtype:      Target floating-point dtype (default ``torch.float16``).
+        device:     Target PyTorch device string (default ``"cuda:0"``).
+
+    Returns:
+        A 5-D ``(B, C, T, H, W)`` tensor on *device* with *dtype*.
+
+    Raises:
+        ValueError: If *input_path* does not exist or does not end with
+                    ``.pt``, or if the loaded tensor is not 4-D or 5-D.
+    """
+    # 1. Validate path.
     if not os.path.exists(input_path):
-        raise FileNotFoundError(f"Input file not found: {input_path!r}")
+        raise ValueError(f"Input file not found: {input_path!r}")
     if not input_path.endswith(".pt"):
         raise ValueError(f"Expected a .pt file, got: {input_path!r}")
 
+    # 2. Load tensor (safe weights-only).
     tensor: torch.Tensor = torch.load(input_path, weights_only=True)
-    tensor = tensor.to(dtype=dtype).to(device=device)
 
+    # 3. Cast dtype.
+    tensor = tensor.to(dtype=dtype)
+
+    # 4. Move to device.
+    tensor = tensor.to(device=device)
+
+    # 5. Validate / normalise shape.
     if tensor.ndim == 4:
         tensor = tensor.unsqueeze(0)
     elif tensor.ndim != 5:
         raise ValueError(
             f"Expected 4-D (C,T,H,W) or 5-D (B,C,T,H,W) tensor, "
-            f"got shape {tuple(tensor.shape)}"
+            f"got {tensor.ndim}-D with shape {tuple(tensor.shape)}"
         )
 
-    print(f"[stage_preprocess] shape={tuple(tensor.shape)} dtype={tensor.dtype} device={tensor.device}")
+    # 6. Return.
     return tensor
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Standalone test: preprocess a .pt tensor.")
+    parser = argparse.ArgumentParser(
+        description="Pipeline stage: preprocess a .pt input tensor.",
+    )
     parser.add_argument("--input", required=True, metavar="PATH",
                         help="Path to the input .pt tensor file.")
-    parser.add_argument("--precision", default="fp16", choices=sorted(PRECISION_MAP),
+    parser.add_argument("--precision", default="fp16",
+                        choices=sorted(PRECISION_MAP),
                         help="Target dtype (default: fp16).")
-    parser.add_argument("--device", default="cuda:0", help="Target device (default: cuda:0).")
-    parser.add_argument("--output-path", default=None, metavar="PATH",
-                        help="If set, save the preprocessed tensor here.")
+    parser.add_argument("--output-path", required=True, metavar="PATH",
+                        help="Path to save the preprocessed tensor.")
     args = parser.parse_args()
 
     dtype = PRECISION_MAP[args.precision]
 
-    torch.cuda.synchronize(args.device)
+    # GPU-synced timing (team rules).
+    torch.cuda.synchronize()
     t0 = time.perf_counter()
-    tensor = preprocess_input(args.input, dtype=dtype, device=args.device)
-    torch.cuda.synchronize(args.device)
-    elapsed = time.perf_counter() - t0
+    tensor = preprocess_input(args.input, dtype=dtype)
+    torch.cuda.synchronize()
+    t1 = time.perf_counter()
 
-    print(f"shape   : {tuple(tensor.shape)}")
-    print(f"dtype   : {tensor.dtype}")
-    print(f"elapsed : {elapsed:.6f} s")
+    print(f"preprocess elapsed: {t1 - t0:.4f}s")
+    print(f"shape: {tuple(tensor.shape)}")
+    print(f"dtype: {tensor.dtype}")
 
-    if args.output_path:
-        torch.save(tensor, args.output_path)
-        print(f"Saved preprocessed tensor to {args.output_path}")
+    torch.save(tensor, args.output_path)
+    print(f"Saved preprocessed tensor to {args.output_path}")
 
     sys.exit(0)
