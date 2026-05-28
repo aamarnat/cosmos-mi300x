@@ -110,88 +110,26 @@ def _patch_xformers() -> None:
     immediately.  By registering synthetic ``types.ModuleType`` objects
     in ``sys.modules`` we make those import statements resolve to our
     SDPA-backed shim transparently — no downstream code changes required.
+
+    The actual fallback implementations live in ``hip_xformers_shim``
+    (one shim file per concern, following team conventions).  This
+    function only handles importability detection, fake-module wiring,
+    and ``sys.modules`` registration.
     """
     # Skip when the real xformers wheel is already installed.
     if _is_module_available("xformers.ops"):
         return
 
-    import math
-    import torch
-    import torch.nn.functional as F
+    # Import the SDPA-based replacements from our dedicated shim module.
+    from hip_xformers_shim import (
+        memory_efficient_attention,
+        LowerTriangularMask,
+    )
 
-    # -- LowerTriangularMask stub -------------------------------------------
-    # xformers uses LowerTriangularMask as a sentinel object that tells
-    # memory_efficient_attention to apply a causal mask.  We expose a plain
-    # Python class so that downstream ``isinstance(bias, LowerTriangularMask)``
-    # checks work without the real xformers C extension.
-    class LowerTriangularMask:  # noqa: D101 (stub, no public methods needed)
-        """Sentinel type representing a causal lower-triangular attention mask.
-
-        Mirrors ``xformers.ops.LowerTriangularMask`` so that code doing
-        ``isinstance(attn_bias, LowerTriangularMask)`` continues to work when
-        the real xformers package is absent.
-        """
-
-    # -- memory_efficient_attention fallback --------------------------------
-    def memory_efficient_attention(
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attn_bias=None,
-        p: float = 0.0,
-        scale: float | None = None,
-    ) -> torch.Tensor:
-        """Emulate ``xformers.ops.memory_efficient_attention`` via SDPA.
-
-        xformers expects inputs shaped ``(B, S, H, D)``.  SDPA expects
-        ``(B, H, S, D)``, so we transpose around the call.
-
-        ``attn_bias`` handling:
-        - ``LowerTriangularMask`` → ``is_causal=True``.  This is correct
-          because LowerTriangularMask *is* defined as a causal mask in the
-          xformers API; mapping it directly to SDPA's ``is_causal`` path
-          lets the backend choose the most efficient causal kernel (e.g.
-          Flash-Attention or efficient_attention on HIP) instead of
-          materialising an explicit mask tensor.
-        - Any ``torch.Tensor`` attn_bias → converted to a float additive
-          mask and passed as ``attn_mask``.  xformers treats attn_bias as
-          an additive pre-softmax bias (not a boolean mask), so we cast
-          rather than fill-with-inf.
-        - ``None`` → no mask.
-        """
-        # (B, S, H, D) → (B, H, S, D) to match SDPA's convention.
-        query = query.transpose(1, 2)
-        key   = key.transpose(1, 2)
-        value = value.transpose(1, 2)
-
-        # Apply caller-supplied scale by adjusting query.  SDPA's ``scale``
-        # kwarg was added in PyTorch 2.1; pre-scaling keeps us compatible
-        # with older ROCm PyTorch builds.
-        if scale is not None:
-            default_scale = 1.0 / math.sqrt(query.size(-1))
-            query = query * (scale / default_scale)
-
-        is_causal = False
-        attn_mask = None
-
-        if isinstance(attn_bias, LowerTriangularMask):
-            # LowerTriangularMask is a causal sentinel; use SDPA's fast path.
-            is_causal = True
-        elif isinstance(attn_bias, torch.Tensor):
-            # xformers attn_bias is an additive float bias, not a bool mask.
-            attn_mask = attn_bias.to(query.dtype)
-
-        out = F.scaled_dot_product_attention(
-            query, key, value,
-            attn_mask=attn_mask,
-            dropout_p=p,
-            is_causal=is_causal,
-        )
-
-        # Restore xformers' (B, S, H, D) layout.
-        return out.transpose(1, 2)
-
-    # -- Build fake package hierarchy --------------------------------------
+    # Build a minimal fake package hierarchy so that both of these
+    # import styles work transparently in downstream code:
+    #   from xformers.ops import memory_efficient_attention
+    #   from xformers.ops import LowerTriangularMask
     fake_xformers = types.ModuleType("xformers")
     fake_ops = types.ModuleType("xformers.ops")
 
@@ -209,11 +147,11 @@ def _patch_xformers() -> None:
 
     _log_patch(
         "xformers.ops.memory_efficient_attention",
-        "torch.nn.functional.scaled_dot_product_attention (SDPA)",
+        "hip_xformers_shim.memory_efficient_attention (SDPA)",
     )
     _log_patch(
         "xformers.ops.LowerTriangularMask",
-        "hip_compat.LowerTriangularMask (stub sentinel class)",
+        "hip_xformers_shim.LowerTriangularMask (stub sentinel class)",
     )
 
 
