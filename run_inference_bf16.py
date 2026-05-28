@@ -48,3 +48,35 @@ assert torch.cuda.is_bf16_supported(), "BF16 not supported on this GPU"
 
 print("[INFO] Running in BF16 mode")
 DTYPE = torch.bfloat16
+
+# ── Timing accumulator ───────────────────────────────────────────────────
+timings: dict[str, float] = {}
+
+# ── Stage 1: Model loading ───────────────────────────────────────────────
+print(f"[INFO] Loading model from: {args.model_path}")
+
+torch.cuda.synchronize()
+_t0 = time.perf_counter()
+
+model = torch.load(args.model_path, map_location="cuda", weights_only=False)
+model = model.to(dtype=DTYPE, device="cuda")
+model.eval()
+
+torch.cuda.synchronize()
+timings["model_load_s"] = time.perf_counter() - _t0
+
+print(f"[INFO] Model loaded in {timings['model_load_s']:.3f}s")
+
+# ── Stage 2: Input preprocessing ─────────────────────────────────────────
+print(f"[INFO] Loading input tensor from: {args.input}")
+
+torch.cuda.synchronize()
+_t0 = time.perf_counter()
+
+input_tensor = torch.load(args.input, map_location="cpu", weights_only=True)
+input_tensor = input_tensor.to(dtype=DTYPE, device="cuda")
+
+torch.cuda.synchronize()
+timings["preprocess_s"] = time.perf_counter() - _t0
+
+print(f"[INFO] Input preprocessed in {timings['preprocess_s']:.3f}s")
