@@ -36,6 +36,69 @@ _applied_patches: list[str] = []
 # ---------------------------------------------------------------------------
 
 
+def _patch_flash_attention() -> None:
+    """Replace flash_attn with a PyTorch SDPA fallback when unavailable on ROCm.
+
+    flash-attention has no official ROCm/HIP support.  When the package is
+    absent this function injects a shim module so that code doing
+    ``from flash_attn import flash_attn_func`` still runs, routing the call
+    through ``torch.nn.functional.scaled_dot_product_attention`` instead.
+    A WARNING is emitted because the fallback may differ in numerical precision.
+    """
+    try:
+        import flash_attn  # noqa: F401
+        # Real package present — nothing to patch.
+    except ImportError:
+        logger.warning(
+            'cosmos_hip_compat: flash_attn not available on this ROCm build; '
+            'installing SDPA-based shim — numerical semantics may differ.'
+        )
+        flash_attn_shim = types.ModuleType('flash_attn')
+
+        def flash_attn_func(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False, **kwargs):
+            # Replaces flash_attn.flash_attn_func because flash-attn has no ROCm support
+            return torch.nn.functional.scaled_dot_product_attention(
+                q, k, v, dropout_p=dropout_p, scale=softmax_scale, is_causal=causal
+            )
+
+        flash_attn_shim.flash_attn_func = flash_attn_func
+        sys.modules['flash_attn'] = flash_attn_shim
+
+    if 'flash_attention_fallback' not in _applied_patches:
+        _applied_patches.append('flash_attention_fallback')
+
+
+def _patch_device_strings() -> None:
+    """Normalise CUDA device strings so they are accepted by ROCm/HIP builds.
+
+    Some Cosmos helpers hard-code ``'cuda'`` as the device type.  On certain
+    ROCm PyTorch builds ``torch.device('cuda')`` raises a RuntimeError; others
+    silently map it to HIP.  We monkey-patch ``get_device`` (below) as a safe
+    wrapper and record that this normalisation is active.
+    """
+    if 'device_string_normalization' not in _applied_patches:
+        _applied_patches.append('device_string_normalization')
+
+
+def _patch_triton_guard() -> None:
+    """Emit a warning if Triton is unavailable and record the guard patch.
+
+    Triton kernels used by Cosmos are skipped silently on HIP builds that
+    lack Triton support; this function makes the absence explicit in the log
+    so operators know which code paths are inactive.
+    """
+    try:
+        import triton  # noqa: F401
+    except ImportError:
+        logger.warning(
+            'cosmos_hip_compat: triton not available; Triton-based kernels '
+            'will be skipped on this ROCm build.'
+        )
+
+    if 'triton_kernel_guard' not in _applied_patches:
+        _applied_patches.append('triton_kernel_guard')
+
+
 # Replaces direct torch.cuda.amp.autocast because older PyTorch+ROCm builds
 # have dtype handling bugs.
 @contextlib.contextmanager
