@@ -1,27 +1,12 @@
-"""hip_compat – HIP/ROCm compatibility shims for PyTorch-based workloads.
+"""HIP compatibility shim for ROCm environments.
 
-This module provides a collection of monkey-patches and compatibility helpers
-that smooth over behavioural differences between CUDA and HIP (ROCm) runtimes.
-It is designed to be imported early in a process (e.g. from a site-customise
-hook or at the top of an entry-point script) so that all subsequent imports
-see a consistent environment regardless of the underlying GPU backend.
-
-Usage::
-
-    import hip_compat  # patches are applied automatically on import
-
-All patches are registered through :func:`apply_all_patches`, which is called
-automatically at module level.  Individual patches should use :func:`_log_patch`
-to announce themselves and :func:`_is_module_available` to guard against
-importing optional dependencies that may not be present.
+This module provides a lightweight patching layer that redirects
+CUDA-specific calls to their HIP/ROCm equivalents at import time.
+Calling ``apply_all_patches()`` (which happens automatically on
+import) activates every registered compatibility patch.
 """
 
-from __future__ import annotations
-
 import importlib
-import logging
-
-logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -29,32 +14,16 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 def _log_patch(original: str, replacement: str) -> None:
-    """Print a human-readable notice that a patch is being applied.
-
-    Args:
-        original:    Dotted name of the symbol being replaced.
-        replacement: Dotted name (or description) of the replacement.
-    """
+    """Log a single patch application to stdout."""
     print(f"[hip_compat] patching {original} → {replacement}")
 
 
 def _is_module_available(name: str) -> bool:
-    """Return *True* if *name* can be successfully imported, *False* otherwise.
-
-    The import is attempted with :func:`importlib.import_module`; any
-    :exc:`ImportError` (or subclass) is silently swallowed so callers can use
-    this as a simple availability guard without try/except boilerplate.
-
-    Args:
-        name: Fully-qualified module name, e.g. ``"torch.cuda"``.
-
-    Returns:
-        ``True`` when the module is importable, ``False`` otherwise.
-    """
+    """Return *True* if *name* can be imported, *False* otherwise."""
     try:
         importlib.import_module(name)
         return True
-    except ImportError:
+    except ModuleNotFoundError:
         return False
 
 
@@ -63,17 +32,14 @@ def _is_module_available(name: str) -> bool:
 # ---------------------------------------------------------------------------
 
 def apply_all_patches() -> None:
-    """Apply all HIP/ROCm compatibility patches.
+    """Apply every registered HIP compatibility patch.
 
-    This function is the single public entry point for the module.  It will
-    be extended as individual patches are implemented; for now it is an
-    intentional no-op placeholder so that the call at module level is already
-    in place and callers do not need to be updated later.
+    This function is the single public entry point.  Individual
+    patching routines will be added here in later iterations.
     """
 
 
 # ---------------------------------------------------------------------------
 # Auto-apply on import
 # ---------------------------------------------------------------------------
-
 apply_all_patches()
