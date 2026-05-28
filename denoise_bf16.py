@@ -14,6 +14,8 @@ import time
 
 import torch
 
+PRECISION_MAP = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+
 # ── Argument parsing ─────────────────────────────────────────────────────
 parser = argparse.ArgumentParser(
     description="BF16 diffusion denoising loop for Cosmos 2.5 Predict 14B.",
@@ -36,12 +38,16 @@ parser.add_argument(
     help="Number of denoising steps.",
 )
 parser.add_argument(
+    "--precision", default="bf16", choices=sorted(PRECISION_MAP),
+    help="Floating-point precision for inference.",
+)
+parser.add_argument(
     "--timing-output", default="denoise_bf16_timing.json",
     help="Path to save per-stage timing JSON.",
 )
 args = parser.parse_args()
 
-DTYPE = torch.bfloat16
+DTYPE = PRECISION_MAP[args.precision]
 
 # ── Load model and latents ───────────────────────────────────────────────
 print(f"[INFO] Loading model from: {args.model_path}")

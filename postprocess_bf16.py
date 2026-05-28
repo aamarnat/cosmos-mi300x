@@ -7,9 +7,14 @@ Loads a denoised tensor, converts frames to uint8, and writes a video file.
 # HIP/ROCm compatibility shims (must precede torch import)
 import hip_compat  # noqa: F401
 
-import argparse, json, time
+import argparse
+import json
+import time
 
-import torch, torchvision
+import torch
+import torchvision
+
+PRECISION_MAP = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 
 # ── Argument parsing ─────────────────────────────────────────────────────
 ap = argparse.ArgumentParser(description="BF16 video postprocessing.",
@@ -18,13 +23,17 @@ ap.add_argument("--input", default="denoised_bf16.pt", help="Path to denoised te
 ap.add_argument("--output", default="output_bf16.mp4", help="Path to output video.")
 ap.add_argument("--fps", type=int, default=8, help="Frames per second for output video.")
 ap.add_argument("--expected-frames", type=int, default=24, help="Expected frame count.")
+ap.add_argument("--precision", default="bf16", choices=sorted(PRECISION_MAP),
+                help="Floating-point precision for tensor loading.")
 ap.add_argument("--timing-output", default="postprocess_bf16_timing.json",
                 help="Path to save per-stage timing JSON.")
 args = ap.parse_args()
 
+DTYPE = PRECISION_MAP[args.precision]
+
 # ── Load denoised tensor ─────────────────────────────────────────────────
 print(f"[INFO] Loading denoised tensor from: {args.input}")
-denoised = torch.load(args.input, map_location="cuda", weights_only=True)
+denoised = torch.load(args.input, map_location="cuda", weights_only=True).to(dtype=DTYPE)
 
 # ── Postprocessing ───────────────────────────────────────────────────────
 print("[INFO] Starting video postprocessing")
