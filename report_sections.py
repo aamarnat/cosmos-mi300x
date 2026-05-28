@@ -1,74 +1,64 @@
-"""report_sections.py — Markdown section renderers for pipeline reports."""
-
 import os
-
-_VID_EXTS = {".mp4", ".avi", ".mkv"}
-_HIP_SEARCH_DIRS = [".", "./patches", "/opt/rocm/patches"]
+import glob
 
 
-def _human_readable(n: int) -> str:
-    """Format *n* bytes as KB / MB / GB to 2 decimal places."""
-    if n >= 1 << 30:
-        return f"{n / (1 << 30):.2f} GB"
-    if n >= 1 << 20:
-        return f"{n / (1 << 20):.2f} MB"
-    if n >= 1 << 10:
-        return f"{n / (1 << 10):.2f} KB"
-    return f"{n} B"
+def _human_size(size_bytes: int) -> str:
+    """Return human-readable size: KB if < 1 MB, MB if < 1 GB, GB otherwise."""
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.2f} KB"
+    if size_bytes < 1024 * 1024 * 1024:
+        return f"{size_bytes / (1024 * 1024):.2f} MB"
+    return f"{size_bytes / (1024 * 1024 * 1024):.2f} GB"
 
 
-def render_output_files_section(video_dir: str = ".") -> str:
-    """Return a ``## Output Files`` Markdown section.
-
-    Includes a GFM table with raw byte counts *and* human-readable sizes.
-    """
+def render_output_files_section(video_dir: str = '.') -> str:
+    """Return a Markdown section listing output video files with sizes."""
     heading = "## Output Files\n\n"
     try:
-        entries = list(os.scandir(video_dir))
+        files = []
+        for ext in ('*.mp4', '*.avi', '*.mkv'):
+            files.extend(glob.glob(os.path.join(video_dir, ext)))
     except OSError:
         return heading + f"Directory not found: {video_dir}\n"
-
-    videos: list[tuple[str, int]] = []
-    for entry in sorted(entries, key=lambda e: e.name):
-        if entry.is_file() and os.path.splitext(entry.name)[1].lower() in _VID_EXTS:
-            try:
-                videos.append((entry.name, entry.stat().st_size))
-            except OSError:
-                videos.append((entry.name, -1))
-
-    if not videos:
+    if not files:
+        if not os.path.isdir(video_dir):
+            return heading + f"Directory not found: {video_dir}\n"
         return heading + "No output video files found.\n"
-
-    rows = [
+    files.sort()
+    lines = [
         "| Filename | Size (bytes) | Size (human-readable) |",
         "|---|---|---|",
     ]
-    for name, size in videos:
-        if size < 0:
-            rows.append(f"| {name} | error | error |")
-        else:
-            rows.append(f"| {name} | {size} | {_human_readable(size)} |")
-    return heading + "\n".join(rows) + "\n"
+    for fpath in files:
+        name = os.path.basename(fpath)
+        try:
+            size = os.path.getsize(fpath)
+        except OSError:
+            size = 0
+        lines.append(f"| {name} | {size} | {_human_size(size)} |")
+    return heading + "\n".join(lines) + "\n"
 
 
 def render_notes_section() -> str:
-    """Return a ``## Notes`` Markdown section about ROCm patches."""
+    """Return a Markdown section with ROCm compatibility patch info."""
     heading = "## Notes\n\n"
-    fname = "hip_compat.py"
-
-    for search_dir in _HIP_SEARCH_DIRS:
-        fpath = os.path.join(search_dir, fname)
-        if os.path.isfile(fpath):
+    search_paths = [
+        './hip_compat.py',
+        './patches/hip_compat.py',
+        '/opt/rocm/patches/hip_compat.py',
+    ]
+    for path in search_paths:
+        if os.path.isfile(path):
             try:
-                with open(fpath, encoding="utf-8") as fh:
-                    line_count = sum(1 for _ in fh)
+                with open(path) as f:
+                    line_count = len(f.readlines())
+                return heading + (
+                    f"ROCm compatibility patches applied from"
+                    f" {path} ({line_count} lines).\n"
+                )
             except PermissionError:
                 return heading + (
-                    f"Found `{fpath}` but it could not be read (permission denied).\n"
+                    f"ROCm compatibility patches found at"
+                    f" {path} but file is unreadable.\n"
                 )
-            return heading + (
-                f"ROCm compatibility patches were applied via `{fpath}` "
-                f"({line_count} lines).\n"
-            )
-
     return heading + "No ROCm compatibility patches detected.\n"
