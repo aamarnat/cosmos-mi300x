@@ -13,10 +13,13 @@ Rules enforced throughout:
     than silently proceeding.
 """
 
+import contextlib
 import logging
 import warnings  # used by patch helpers added later
 import sys       # used by patch helpers added later
 import functools
+
+import torch
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +33,53 @@ _applied_patches: list[str] = []
 # ---------------------------------------------------------------------------
 
 
+# Replaces direct torch.cuda.amp.autocast because older PyTorch+ROCm builds
+# have dtype handling bugs.
+@contextlib.contextmanager
+def safe_autocast(dtype: torch.dtype = torch.float16, enabled: bool = True):
+    """Context manager that wraps torch autocast with graceful ROCm fallbacks.
+
+    Attempt order:
+    1. Modern API  – ``torch.amp.autocast('cuda', ...)``
+    2. Legacy API  – ``torch.cuda.amp.autocast(...)``  (emits WARNING)
+    3. No-op       – yields without mixed precision    (emits WARNING)
+    """
+    # --- attempt 1: modern API (PyTorch >= 1.10 + functional ROCm support) ---
+    try:
+        with torch.amp.autocast('cuda', dtype=dtype, enabled=enabled):
+            yield
+        return
+    except (AttributeError, RuntimeError):
+        pass
+
+    # --- attempt 2: legacy cuda.amp API ---
+    try:
+        logger.warning(
+            '# ROCm autocast: falling back to torch.cuda.amp.autocast due to'
+            ' older PyTorch+ROCm build'
+        )
+        with torch.cuda.amp.autocast(enabled=enabled, dtype=dtype):
+            yield
+        return
+    except (AttributeError, RuntimeError):
+        pass
+
+    # --- attempt 3: no-op, run without mixed precision ---
+    logger.warning(
+        '# ROCm autocast: autocast not available, running without mixed'
+        ' precision'
+    )
+    yield
+
+
+def _patch_autocast() -> None:
+    """Verify ``safe_autocast`` is importable/callable and register the patch."""
+    # Confirm that the symbol is present in this module and is callable.
+    assert callable(safe_autocast), "safe_autocast must be callable"
+    if 'safe_autocast' not in _applied_patches:
+        _applied_patches.append('safe_autocast')
+
+
 def apply_all_patches() -> None:
     """Apply every CUDA-to-HIP compatibility patch in the required order.
 
@@ -38,8 +88,9 @@ def apply_all_patches() -> None:
     label is recorded in `_applied_patches` only once, so calling this a
     second time will not produce duplicate audit entries.
     """
-    # Individual patch calls will be inserted here, e.g.:
-    #   _patch_something()
+    _patch_autocast()
+
+    # Additional patch calls will be inserted here, e.g.:
     #   _patch_something_else()
     #
     # Each patch helper is responsible for appending its label via:
