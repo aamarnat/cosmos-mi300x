@@ -57,8 +57,9 @@ def main() -> None:
     # --- 3. Preprocess ---
     tensor = preprocess_image(pil_image, target_size=resolution, precision=args.precision)
 
-    # --- 4. Synchronize GPU before stopping timer ---
-    torch.cuda.synchronize()
+    # --- 4. Synchronize GPU before stopping timer (only when CUDA is available) ---
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
     elapsed = time.perf_counter() - t_start
 
     # --- 5. Save tensor ---

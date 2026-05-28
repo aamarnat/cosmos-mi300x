@@ -33,5 +33,7 @@ def preprocess_image(
             f"Unknown precision {precision!r}; valid options: {sorted(PRECISION_MAP)}"
         )
     tensor = tensor.to(PRECISION_MAP[precision])
-    # 5. Move to GPU and return.
-    return tensor.cuda()
+    # 5. Move to GPU if available, otherwise stay on CPU.
+    if torch.cuda.is_available():
+        tensor = tensor.cuda()
+    return tensor
