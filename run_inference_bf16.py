@@ -475,13 +475,140 @@ def save_timings(timings_data: dict, output_path: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# print_comparison – stub (implementation deferred to next subtask)
+# print_comparison – side-by-side FP16 vs BF16 timing table
 # ---------------------------------------------------------------------------
 
-def print_comparison(args: argparse.Namespace) -> None:  # noqa: D401
-    """Compare BF16 artefacts against a reference run (stub – not yet implemented)."""
-    # TODO: implement verification / comparison logic in the next subtask.
-    raise NotImplementedError("print_comparison is not yet implemented.")
+# Keys that map to human-readable phase labels, in display order.
+_PHASE_KEYS: list[tuple[str, str]] = [
+    ("t_load",       "Model load"),
+    ("t_pre",        "Pre-process"),
+    ("t_denoise",    "Denoising loop"),
+    ("t_post",       "Post-process"),
+    ("t_save_video", "Save video"),
+    ("t_total",      "TOTAL"),
+]
+
+# Columns widths (characters) – adjust if phase labels grow longer.
+_W_PHASE   = 18   # "Phase" column
+_W_TIME    = 10   # "FP16 (s)" / "BF16 (s)" columns
+_W_FASTER  =  6   # "Faster" column  (e.g. "BF16")
+_W_SPEEDUP = 10   # "Speedup" column (e.g. "+12.34 %")
+
+
+def _load_timing_json(path: pathlib.Path) -> dict:
+    """Load a timing JSON file and return its contents as a dict.
+
+    Raises ``SystemExit`` with a clear error message if the file is missing
+    or cannot be decoded, so the caller does not need to handle raw exceptions.
+    """
+    if not path.is_file():
+        print(
+            f"[print_comparison] ERROR: timing file not found: {path}\n"
+            "  Run the corresponding inference script first to generate it.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except json.JSONDecodeError as exc:
+        print(
+            f"[print_comparison] ERROR: could not decode JSON from {path}: {exc}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+def _fmt_time(value: float | None) -> str:
+    """Format a timing value (seconds) for table display."""
+    if value is None:
+        return "N/A"
+    return f"{value:.3f}"
+
+
+def _separator(char: str = "-") -> str:
+    """Build a full-width separator row using *char*."""
+    total = _W_PHASE + _W_TIME + _W_TIME + _W_FASTER + _W_SPEEDUP + 4 * 3 + 1
+    return char * total
+
+
+def print_comparison(args: argparse.Namespace) -> None:
+    """Load timing_fp16.json and timing_bf16.json, then print a side-by-side table.
+
+    Output format (stdout)::
+
+        ┌──────────────────┬──────────┬──────────┬──────┬──────────┐
+        │ Phase            │ FP16 (s) │ BF16 (s) │Faster│  Speedup │
+        ├──────────────────┼──────────┼──────────┼──────┼──────────┤
+        │ Model load       │   12.345 │   11.987 │ BF16 │  +2.99 % │
+        │ …                │      …   │      …   │  …   │      …   │
+        ├──────────────────┼──────────┼──────────┼──────┼──────────┤
+        │ TOTAL            │  123.456 │  118.321 │ BF16 │  +4.34 % │
+        └──────────────────┴──────────┴──────────┴──────┴──────────┘
+
+    Args:
+        args: Parsed CLI namespace; ``args.output_dir`` locates the JSON files.
+    """
+    output_dir: pathlib.Path = args.output_dir
+
+    fp16_path = output_dir / "timing_fp16.json"
+    bf16_path = output_dir / "timing_bf16.json"
+
+    fp16_data = _load_timing_json(fp16_path)
+    bf16_data = _load_timing_json(bf16_path)
+
+    # ── Header ────────────────────────────────────────────────────────────────
+    sep = _separator("-")
+    header = (
+        f"{'Phase':<{_W_PHASE}} | "
+        f"{'FP16 (s)':>{_W_TIME}} | "
+        f"{'BF16 (s)':>{_W_TIME}} | "
+        f"{'Faster':^{_W_FASTER}} | "
+        f"{'Speedup':>{_W_SPEEDUP}}"
+    )
+    print()
+    print(sep)
+    print(header)
+    print(sep)
+
+    # ── Data rows ─────────────────────────────────────────────────────────────
+    for key, label in _PHASE_KEYS:
+        # Insert a separator before the TOTAL row.
+        if key == "t_total":
+            print(sep)
+
+        fp16_val: float | None = fp16_data.get(key)
+        bf16_val: float | None = bf16_data.get(key)
+
+        # Determine which precision was faster and by how much.
+        if fp16_val is not None and bf16_val is not None and fp16_val > 0:
+            if bf16_val < fp16_val:
+                faster_tag = "BF16"
+                pct = (fp16_val - bf16_val) / fp16_val * 100.0
+                speedup_str = f"+{pct:.2f} %"
+            elif fp16_val < bf16_val:
+                faster_tag = "FP16"
+                pct = (bf16_val - fp16_val) / bf16_val * 100.0
+                speedup_str = f"+{pct:.2f} %"
+            else:
+                faster_tag = "TIE"
+                speedup_str = "  0.00 %"
+        else:
+            faster_tag = "N/A"
+            speedup_str = "N/A"
+
+        row = (
+            f"{label:<{_W_PHASE}} | "
+            f"{_fmt_time(fp16_val):>{_W_TIME}} | "
+            f"{_fmt_time(bf16_val):>{_W_TIME}} | "
+            f"{faster_tag:^{_W_FASTER}} | "
+            f"{speedup_str:>{_W_SPEEDUP}}"
+        )
+        print(row)
+
+    print(sep)
+    print()
 
 
 # ---------------------------------------------------------------------------
