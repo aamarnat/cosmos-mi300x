@@ -89,17 +89,24 @@ def main(args, dtype, timings):
         pipeline.model.model.to(device="cuda:0", dtype=dtype)
         pipeline.model.model.eval()
 
-    # Enter no_grad for all subsequent phases
-    torch.no_grad().__enter__()
+    # All subsequent phases run without gradient tracking.
+    with torch.no_grad():
+        # === PREPROCESSING PHASE ===
+        pass
 
-    # === PREPROCESSING PHASE ===
+
+def _save_timings(timings, path="timings.json"):
+    """Persist collected timings to disk (called even on partial runs)."""
+    with open(path, "w") as fh:
+        json.dump(timings, fh, indent=2)
+    print(f"Timings written to {path}")
 
 
 if __name__ == "__main__":
     parser = build_parser()
     args = parser.parse_args()
     dtype = DTYPE_MAP[args.precision]
-    main(args, dtype, timings)
-    with open("timings.json", "w") as f:
-        json.dump(timings, f, indent=2)
-    print("Timings written to timings.json")
+    try:
+        main(args, dtype, timings)
+    finally:
+        _save_timings(timings)
