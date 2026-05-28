@@ -24,6 +24,8 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+__all__ = ['apply_all_patches', 'get_device', 'safe_autocast', 'triton_kernel_guard']
+
 # Registry of patch labels that have been successfully applied.
 # Each entry is a plain string such as "patch_foo" added by the corresponding
 # patch function after it completes without error.
@@ -167,28 +169,16 @@ def apply_all_patches() -> None:
     label is recorded in `_applied_patches` only once, so calling this a
     second time will not produce duplicate audit entries.
     """
+    _patch_flash_attention()
+    _patch_device_strings()
     _patch_autocast()
     _patch_xformers()
+    _patch_triton_guard()
 
-    # Additional patch calls will be inserted here, e.g.:
-    #   _patch_something_else()
-    #
-    # Each patch helper is responsible for appending its label via:
-    #   if "patch_label" not in _applied_patches:
-    #       _applied_patches.append("patch_label")
-
-    if _applied_patches:
-        logger.info(
-            "cosmos_hip_compat: %d patch(es) applied: %s",
-            len(_applied_patches),
-            ", ".join(_applied_patches),
-        )
-    else:
-        logger.info("cosmos_hip_compat: no patches were applied.")
+    logger.info(f'cosmos_hip_compat: {len(_applied_patches)} patches applied: {_applied_patches}')
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.DEBUG)  # DEBUG so smoke-test output is visible
+    logging.basicConfig(level=logging.INFO)
     apply_all_patches()
-    for entry in _applied_patches:
-        print(entry)
+    print(f'Applied patches: {_applied_patches}')
