@@ -18,6 +18,7 @@ import logging
 import warnings  # used by patch helpers added later
 import sys       # used by patch helpers added later
 import functools
+import types
 
 import torch
 
@@ -91,6 +92,73 @@ def _patch_autocast() -> None:
         _applied_patches.append('safe_autocast')
 
 
+def _patch_xformers() -> None:
+    """Inject a minimal xformers shim when the real package is unavailable on ROCm.
+
+    xformers has no official ROCm/HIP support, so this function registers fake
+    ``xformers`` and ``xformers.ops`` modules in ``sys.modules`` that redirect
+    ``memory_efficient_attention`` calls to PyTorch's own SDPA kernel.  If the
+    real xformers is already installed the function returns immediately without
+    touching ``sys.modules``.
+    """
+    # --- step 1: check whether the real xformers is already available ----------
+    try:
+        import xformers        # noqa: F401
+        import xformers.ops    # noqa: F401
+        # Both imports succeeded — nothing to do.
+        return
+    except ImportError:
+        pass
+
+    # --- step 2a: create the top-level shim module ----------------------------
+    xformers_shim = types.ModuleType('xformers')
+
+    # --- step 2b: create the xformers.ops sub-shim ----------------------------
+    xformers_ops_shim = types.ModuleType('xformers.ops')
+
+    # --- step 2c: define the fallback attention function ----------------------
+    _warned_once: list[bool] = [False]  # mutable cell so the closure can flip it
+
+    def memory_efficient_attention(
+        query,
+        key,
+        value,
+        attn_bias=None,
+        p: float = 0.0,
+        scale=None,
+        **kwargs,
+    ):
+        # Replaces xformers.ops.memory_efficient_attention because xformers has no ROCm support
+        if not _warned_once[0]:
+            logger.warning(
+                '# ROCm fallback: xformers not available, using torch SDPA instead'
+            )
+            _warned_once[0] = True
+
+        return torch.nn.functional.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            attn_mask=attn_bias,
+            dropout_p=p,
+            scale=scale,
+        )
+
+    # --- step 2d: attach the function to the ops sub-shim --------------------
+    xformers_ops_shim.memory_efficient_attention = memory_efficient_attention
+
+    # --- step 2e: attach ops as an attribute of the top-level shim -----------
+    xformers_shim.ops = xformers_ops_shim
+
+    # --- step 2f: register both shims in sys.modules -------------------------
+    sys.modules['xformers'] = xformers_shim
+    sys.modules['xformers.ops'] = xformers_ops_shim
+
+    # --- step 3: record the patch --------------------------------------------
+    if 'xformers_fallback' not in _applied_patches:
+        _applied_patches.append('xformers_fallback')
+
+
 def apply_all_patches() -> None:
     """Apply every CUDA-to-HIP compatibility patch in the required order.
 
@@ -100,6 +168,7 @@ def apply_all_patches() -> None:
     second time will not produce duplicate audit entries.
     """
     _patch_autocast()
+    _patch_xformers()
 
     # Additional patch calls will be inserted here, e.g.:
     #   _patch_something_else()
