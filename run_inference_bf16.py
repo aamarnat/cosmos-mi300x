@@ -402,3 +402,186 @@ def postprocess_video(
         frames: np.ndarray = (vid * 255).to(torch.uint8).cpu().numpy()
 
     return frames
+
+
+# ---------------------------------------------------------------------------
+# save_video – write uint8 frames to output_bf16.mp4
+# ---------------------------------------------------------------------------
+
+def save_video(frames: "numpy.ndarray", output_path: str) -> None:
+    """Write a ``(T, H, W, 3)`` uint8 numpy array to an MP4 file.
+
+    The output file is always named ``output_bf16.mp4`` (the *output_path*
+    argument controls where it lives).  ``imageio`` is used as the writer
+    backend.  A :class:`TimingSection` records the wall-clock cost under the
+    key ``"t_save_video"`` in the module-level ``timings`` dict.
+
+    Args:
+        frames:      ``(T, H, W, 3)`` uint8 numpy array of RGB frames.
+        output_path: Destination file path (should end in ``.mp4``).
+    """
+    with TimingSection(timings, "t_save_video"):
+        # Ensure parent directory exists before writing.
+        pathlib.Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+
+        writer = imageio.get_writer(output_path, fps=24, codec="libx264",
+                                    quality=8, macro_block_size=1)
+        try:
+            for frame in frames:
+                writer.append_data(frame)
+        finally:
+            # close() flushes the MP4 container index and guarantees that the
+            # file is fully committed to disk before we return.
+            writer.close()
+
+        # Verify the file was actually written.
+        if not pathlib.Path(output_path).is_file():
+            raise RuntimeError(
+                f"save_video: expected output file not found: {output_path}"
+            )
+
+    print(f"[save_video] wrote {pathlib.Path(output_path).stat().st_size} bytes "
+          f"→ {output_path}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# save_timings – write timing data to timing_bf16.json
+# ---------------------------------------------------------------------------
+
+def save_timings(timings_data: dict, output_path: str) -> None:
+    """Serialise timing data (plus a ``"precision"`` tag) to a JSON file.
+
+    The ``"precision": "bf16"`` field is always injected so downstream
+    comparison tools can identify the provenance of the timing record without
+    inspecting the filename.  The file handle is explicitly flushed and closed
+    before the function returns so callers can rely on the data being durable.
+
+    Args:
+        timings_data: Dict of section-name → elapsed-seconds mappings.
+        output_path:  Destination file path (should end in ``.json``).
+    """
+    pathlib.Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+
+    payload = {"precision": "bf16"}
+    payload.update(timings_data)
+
+    with open(output_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+        fh.write("\n")          # trailing newline for POSIX compliance
+        fh.flush()              # push user-space buffer to OS
+        os.fsync(fh.fileno())   # ensure OS buffer is committed to storage
+
+    print(f"[save_timings] wrote timing data → {output_path}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# print_comparison – stub (implementation deferred to next subtask)
+# ---------------------------------------------------------------------------
+
+def print_comparison(args: argparse.Namespace) -> None:  # noqa: D401
+    """Compare BF16 artefacts against a reference run (stub – not yet implemented)."""
+    # TODO: implement verification / comparison logic in the next subtask.
+    raise NotImplementedError("print_comparison is not yet implemented.")
+
+
+# ---------------------------------------------------------------------------
+# main – top-level orchestration
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    """Orchestrate the full BF16 inference run.
+
+    Workflow (non-verify mode)
+    --------------------------
+    1. ``parse_args()``            – resolve CLI flags
+    2. ``load_model()``            – load Cosmos AR pipeline in BF16
+    3. ``preprocess_input()``      – load & condition the input image
+    4. ``run_denoising_loop()``    – denoise under BF16 autocast
+    5. ``postprocess_video()``     – convert latents → uint8 frames
+    6. ``save_video()``            – write ``output_bf16.mp4``
+    7. ``save_timings()``          – write ``timing_bf16.json``
+
+    Verify mode
+    -----------
+    When ``--verify`` is passed the function delegates immediately to
+    :func:`print_comparison` and exits without running inference.
+    """
+    args = parse_args()
+
+    # ── Verify / comparison mode ──────────────────────────────────────────────
+    if args.verify:
+        print_comparison(args)
+        sys.exit(0)
+
+    # ── Resolve output paths ──────────────────────────────────────────────────
+    output_dir: pathlib.Path = args.output_dir
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    video_path  = str(output_dir / "output_bf16.mp4")
+    timing_path = str(output_dir / "timing_bf16.json")
+
+    # ── Resolve dtype and device ──────────────────────────────────────────────
+    dtype  = DTYPE_MAP.get(args.precision, torch.bfloat16)
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+
+    print(f"[main] device={device}  precision={args.precision}  "
+          f"num_steps={args.num_steps}", flush=True)
+
+    # ── Step 1: load model ────────────────────────────────────────────────────
+    t0_total = time.perf_counter()
+
+    pipeline = load_model(
+        device=device,
+        dtype=dtype,
+        checkpoint_dir=args.checkpoint_dir,
+    )
+
+    # ── Step 2: preprocess conditioning image ─────────────────────────────────
+    pixel_tensor = preprocess_input(
+        input_data=args.input,
+        timings=timings,
+        device=device,
+    )
+
+    # ── Step 3: denoising loop ────────────────────────────────────────────────
+    # The AR pipeline exposes its core model at pipeline.model.model (standard
+    # Cosmos layout).  We pass only the inner model so run_denoising_loop can
+    # probe for denoise_step directly.
+    inner_model = getattr(getattr(pipeline, "model", pipeline), "model", pipeline)
+
+    denoised_latents = run_denoising_loop(
+        model=inner_model,
+        latents=pixel_tensor,
+        num_steps=args.num_steps,
+        timings=timings,
+    )
+
+    # ── Step 4: postprocess ───────────────────────────────────────────────────
+    frames = postprocess_video(
+        output_tensors=denoised_latents,
+        timings=timings,
+    )
+
+    # ── Step 5: save video ────────────────────────────────────────────────────
+    save_video(frames, video_path)
+
+    # ── Step 6: record total wall-clock time and save timings ─────────────────
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    timings["t_total"] = time.perf_counter() - t0_total
+
+    save_timings(timings, timing_path)
+
+    print(
+        f"[main] done — video: {video_path}  timings: {timing_path}  "
+        f"total: {timings['t_total']:.2f}s",
+        flush=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    main()
