@@ -181,4 +181,5 @@ def apply_all_patches() -> None:
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     apply_all_patches()
-    print(f'Applied patches: {_applied_patches}')
+    for patch in _applied_patches:
+        print(f'Applied patches: {_applied_patches}')
