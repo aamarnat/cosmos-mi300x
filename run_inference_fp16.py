@@ -135,7 +135,7 @@ def main(args, dtype, timings):
             # temporal extent of the clip.
             generate_fn = getattr(pipeline, "generate", None)
             if generate_fn is not None:
-                raw_output = pipeline.generate(
+                raw_output = generate_fn(
                     conditioning_image=pixel_tensor,   # (1, 3, H, W) in [-1, 1]
                     num_frames=num_frames,
                     fps=fps,
@@ -147,6 +147,19 @@ def main(args, dtype, timings):
                     pixel_tensor,
                     num_video_frames=num_frames,
                 )
+
+        # ── SAVE VIDEO ARTIFACT ───────────────────────────────────────────────
+        # Normalise raw_output to uint8 frames and write to disk as mp4.
+        vid = raw_output.float().clamp(-1, 1)           # (1, C, T, H, W) or (1, T, C, H, W)
+        if vid.ndim == 5 and vid.shape[1] == 3:         # (1, C, T, H, W) → (T, H, W, C)
+            vid = vid[0].permute(1, 2, 3, 0)
+        elif vid.ndim == 5:                             # (1, T, C, H, W) → (T, H, W, C)
+            vid = vid[0].permute(0, 2, 3, 1)
+        else:                                           # (T, C, H, W) → (T, H, W, C)
+            vid = vid.permute(0, 2, 3, 1)
+        frames = ((vid * 0.5 + 0.5) * 255).to(torch.uint8).cpu().numpy()
+        imageio.mimwrite(args.output, frames, fps=pipeline.gen_cfg["fps"])
+        print(f"Video saved to {args.output} ({frames.shape[0]} frames)")
 
 
 def _save_timings(timings, path="timings.json"):
