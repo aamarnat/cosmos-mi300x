@@ -123,6 +123,31 @@ def main(args, dtype, timings):
             # relying on this closure's local scope.
             pipeline.gen_cfg = {"num_frames": 24, "fps": 5, "dt": 0.2}
 
+        # ── DENOISING / GENERATION PHASE ──────────────────────────────────────
+        with SyncTimer(timings, "t_denoise"):
+            num_frames = pipeline.gen_cfg["num_frames"]   # 24
+            fps        = pipeline.gen_cfg["fps"]           # 5  →  dt = 0.2 s
+
+            # Cosmos AR pipelines expose a `generate` method that accepts a
+            # conditioning pixel tensor and returns the raw output (latents or
+            # decoded pixel tensor depending on whether the diffusion decoder is
+            # enabled).  We pass the standard generation kwargs that control the
+            # temporal extent of the clip.
+            generate_fn = getattr(pipeline, "generate", None)
+            if generate_fn is not None:
+                raw_output = pipeline.generate(
+                    conditioning_image=pixel_tensor,   # (1, 3, H, W) in [-1, 1]
+                    num_frames=num_frames,
+                    fps=fps,
+                )
+            else:
+                # Fallback: run the AR model's sampling loop directly and
+                # collect the resulting token sequence as the raw output.
+                raw_output = pipeline.model.model.generate(
+                    pixel_tensor,
+                    num_video_frames=num_frames,
+                )
+
 
 def _save_timings(timings, path="timings.json"):
     """Persist collected timings to disk (called even on partial runs)."""
