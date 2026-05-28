@@ -98,11 +98,9 @@ try:
                 if line.startswith("version:"):
                     driver_ver = line.split(":", 1)[1].strip()
                     break
-    print(f"[{'PASS' if driver_ver else 'FAIL'}] Kernel: {kernel_ver} | AMD driver: {driver_ver or 'NOT FOUND'}")
-    results.append(("kernel_driver", bool(driver_ver)))
-    if not driver_ver:
-        raise RuntimeError("AMD driver version could not be determined")
-except RuntimeError as e:
-    if not any(k == "kernel_driver" for k, _ in results):
-        print(f"[FAIL] Kernel & driver check failed: {e}")
-        results.append(("kernel_driver", False))
+    ok = bool(driver_ver)
+    print(f"[{'PASS' if ok else 'FAIL'}] Kernel: {kernel_ver} | AMD driver: {driver_ver or 'NOT FOUND'}")
+    results.append(("kernel_driver", ok))
+except Exception as e:
+    print(f"[FAIL] Kernel & driver check failed: {e}")
+    results.append(("kernel_driver", False))
