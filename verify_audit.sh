@@ -6,6 +6,7 @@
 set -uo pipefail
 
 FAIL_COUNT=0
+trap 'rm -f test_requirements.txt' EXIT
 
 # ── Helper ────────────────────────────────────────────────────────────────────
 
@@ -16,7 +17,7 @@ check_contains() {
     if echo "$text" | grep -qF "$pattern"; then
         echo "PASS: $label"
     else
-        echo "FAIL: $label"
+        echo "FAIL: $label — expected to find: $pattern"
         (( FAIL_COUNT++ )) || true
     fi
 }
