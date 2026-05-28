@@ -153,7 +153,9 @@ def main(args, dtype, timings):
             # Decode latents through the VAE when the diffusion decoder is
             # disabled (raw_output lives in latent space); if the pipeline
             # already returns pixel tensors this is a no-op identity path.
-            vae = getattr(pipeline, "tokenizer", None) or getattr(pipeline, "vae", None)
+            # NOTE: only use the actual VAE decoder here — a tokenizer is NOT
+            # a VAE and calling .decode() on it would produce nonsensical output.
+            vae = getattr(pipeline, "vae", None)
             if vae is not None and raw_output.shape[-3] not in (1, 3):
                 # Latent tensor: decode to pixel space via the VAE decoder.
                 raw_output = vae.decode(raw_output)
