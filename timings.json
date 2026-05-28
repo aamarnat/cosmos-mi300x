@@ -1,4 +1,4 @@
 {
-  "draw_ball_seconds": 0.042091,
-  "precision": "bf16"
+  "draw_ball_seconds": 0.157547,
+  "precision": "fp16"
 }
