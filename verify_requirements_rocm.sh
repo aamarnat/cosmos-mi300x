@@ -2,6 +2,8 @@
 # verify_requirements_rocm.sh — Validate that requirements_rocm.txt meets all acceptance criteria.
 # Self-contained; exits 0 if all checks pass, 1 otherwise.
 
+set -uo pipefail
+
 PASSED=0
 FAILED=0
 TARGET="${1:-requirements_rocm.txt}"
