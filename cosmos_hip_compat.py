@@ -76,6 +76,10 @@ def _patch_device_strings() -> None:
     silently map it to HIP.  We monkey-patch ``get_device`` (below) as a safe
     wrapper and record that this normalisation is active.
     """
+    logger.info(
+        'cosmos_hip_compat: device string normalization active — '
+        '"cuda" device strings will be accepted on ROCm/HIP builds.'
+    )
     if 'device_string_normalization' not in _applied_patches:
         _applied_patches.append('device_string_normalization')
 
@@ -173,7 +177,10 @@ def _patch_xformers() -> None:
         # Both imports succeeded — nothing to do.
         return
     except ImportError:
-        pass
+        logger.warning(
+            'cosmos_hip_compat: xformers not available on this ROCm build; '
+            'installing SDPA-based shim — numerical semantics may differ.'
+        )
 
     # --- step 2a: create the top-level shim module ----------------------------
     xformers_shim = types.ModuleType('xformers')
