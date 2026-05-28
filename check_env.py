@@ -53,8 +53,6 @@ def check_pytorch():
         )
         ERRORS.append(msg)
 
-# --- sections below will be appended ---
-
 def check_rocm_version():
     """Check and print the ROCm stack version.
 
@@ -129,22 +127,77 @@ def check_driver_version():
         print("[WARN] Could not determine amdgpu driver version")
 
 
-def main():
-    """Run every check and exit non-zero if any critical error was recorded."""
+def check_gpu_info():
+    """Print GPU device name, VRAM, and compute capability (or GFX arch on ROCm)."""
+    import torch
+
+    print_section("GPU Information")
+
+    if not torch.cuda.is_available():
+        print("[SKIP] No CUDA/ROCm-visible GPU; skipping GPU info.")
+        return
+
+    device_name = torch.cuda.get_device_name(0)
+    print(f"Device name     : {device_name}")
+
+    props = torch.cuda.get_device_properties(0)
+    vram_gib = props.total_memory / (1024 ** 3)
+    print(f"VRAM            : {vram_gib:.2f} GiB")
+
+    major, minor = torch.cuda.get_device_capability(0)
+    if (major, minor) == (0, 0):
+        # ROCm path: capability is not meaningful; try GFX arch instead
+        gcn_arch = getattr(props, "gcnArchName", None)
+        if gcn_arch:
+            print(f"GFX arch        : {gcn_arch}")
+        else:
+            print("Compute cap     : N/A")
+    else:
+        print(f"Compute cap     : {major}.{minor}")
+
+    if "MI300X" not in device_name:
+        print(
+            f"[WARN] GPU '{device_name}' is not MI300X — "
+            "results may differ from the reference configuration."
+        )
+
+
+def smoke_test():
+    """Run a small matrix-multiply on the GPU and report elapsed time."""
+    import torch
+
+    print_section("GPU Smoke Test")
+
+    if not torch.cuda.is_available():
+        print("[SKIP] No CUDA/ROCm-visible GPU; skipping smoke test.")
+        return
+
+    torch.cuda.synchronize()
+    t_start = time.perf_counter()
+
+    a = torch.randn(1024, 1024, device="cuda")
+    b = torch.randn(1024, 1024, device="cuda")
+    _ = a @ b
+
+    torch.cuda.synchronize()
+    t_end = time.perf_counter()
+
+    elapsed_ms = (t_end - t_start) * 1000.0
+    print(f"1024×1024 matmul elapsed: {elapsed_ms:.3f} ms")
+
+
+if __name__ == "__main__":
     check_python_and_os()
     check_pytorch()
     check_rocm_version()
     check_driver_version()
+    check_gpu_info()
+    smoke_test()
 
     if ERRORS:
-        print_section("Summary — CRITICAL errors detected")
         for err in ERRORS:
-            print(f"  • {err}")
+            print(f"[CRITICAL] {err}")
         sys.exit(1)
-    else:
-        print_section("All checks passed")
-        print("No critical issues detected.")
 
-
-if __name__ == "__main__":
-    main()
+    print("All checks passed.")
+    sys.exit(0)
