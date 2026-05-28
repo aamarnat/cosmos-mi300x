@@ -478,135 +478,103 @@ def save_timings(timings_data: dict, output_path: str) -> None:
 # print_comparison – side-by-side FP16 vs BF16 timing table
 # ---------------------------------------------------------------------------
 
-# Keys that map to human-readable phase labels, in display order.
-_PHASE_KEYS: list[tuple[str, str]] = [
-    ("t_load",       "Model load"),
-    ("t_pre",        "Pre-process"),
-    ("t_denoise",    "Denoising loop"),
-    ("t_post",       "Post-process"),
-    ("t_save_video", "Save video"),
-    ("t_total",      "TOTAL"),
-]
-
-# Columns widths (characters) – adjust if phase labels grow longer.
-_W_PHASE   = 18   # "Phase" column
-_W_TIME    = 10   # "FP16 (s)" / "BF16 (s)" columns
-_W_FASTER  =  6   # "Faster" column  (e.g. "BF16")
-_W_SPEEDUP = 10   # "Speedup" column (e.g. "+12.34 %")
-
-
-def _load_timing_json(path: pathlib.Path) -> dict:
-    """Load a timing JSON file and return its contents as a dict.
-
-    Raises ``SystemExit`` with a clear error message if the file is missing
-    or cannot be decoded, so the caller does not need to handle raw exceptions.
-    """
-    if not path.is_file():
-        print(
-            f"[print_comparison] ERROR: timing file not found: {path}\n"
-            "  Run the corresponding inference script first to generate it.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    try:
-        with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
-    except json.JSONDecodeError as exc:
-        print(
-            f"[print_comparison] ERROR: could not decode JSON from {path}: {exc}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-
-def _fmt_time(value: float | None) -> str:
-    """Format a timing value (seconds) for table display."""
-    if value is None:
-        return "N/A"
-    return f"{value:.3f}"
-
-
-def _separator(char: str = "-") -> str:
-    """Build a full-width separator row using *char*."""
-    total = _W_PHASE + _W_TIME + _W_TIME + _W_FASTER + _W_SPEEDUP + 4 * 3 + 1
-    return char * total
-
-
-def print_comparison(args: argparse.Namespace) -> None:
+def print_comparison(output_dir: str) -> None:
     """Load timing_fp16.json and timing_bf16.json, then print a side-by-side table.
 
-    Output format (stdout)::
-
-        ┌──────────────────┬──────────┬──────────┬──────┬──────────┐
-        │ Phase            │ FP16 (s) │ BF16 (s) │Faster│  Speedup │
-        ├──────────────────┼──────────┼──────────┼──────┼──────────┤
-        │ Model load       │   12.345 │   11.987 │ BF16 │  +2.99 % │
-        │ …                │      …   │      …   │  …   │      …   │
-        ├──────────────────┼──────────┼──────────┼──────┼──────────┤
-        │ TOTAL            │  123.456 │  118.321 │ BF16 │  +4.34 % │
-        └──────────────────┴──────────┴──────────┴──────┴──────────┘
-
     Args:
-        args: Parsed CLI namespace; ``args.output_dir`` locates the JSON files.
+        output_dir: Directory containing the two timing JSON files.
     """
-    output_dir: pathlib.Path = args.output_dir
+    # ── Column widths ─────────────────────────────────────────────────────────
+    W_PHASE, W_FP16, W_BF16, W_FASTER, W_SPEEDUP = 30, 12, 12, 8, 10
 
-    fp16_path = output_dir / "timing_fp16.json"
-    bf16_path = output_dir / "timing_bf16.json"
+    # ── Load both timing files ────────────────────────────────────────────────
+    fp16_path = os.path.join(output_dir, "timing_fp16.json")
+    bf16_path = os.path.join(output_dir, "timing_bf16.json")
 
-    fp16_data = _load_timing_json(fp16_path)
-    bf16_data = _load_timing_json(bf16_path)
+    try:
+        with open(fp16_path, encoding="utf-8") as fh:
+            fp16_data: dict = json.load(fh)
+    except FileNotFoundError:
+        print(f"[print_comparison] file not found: {fp16_path}")
+        return
+
+    try:
+        with open(bf16_path, encoding="utf-8") as fh:
+            bf16_data: dict = json.load(fh)
+    except FileNotFoundError:
+        print(f"[print_comparison] file not found: {bf16_path}")
+        return
+
+    # ── Collect phase keys (union), excluding "total" ─────────────────────────
+    all_keys = set(fp16_data.keys()) | set(bf16_data.keys())
+    phases = sorted(k for k in all_keys if k != "total" and isinstance(fp16_data.get(k, bf16_data.get(k)), (int, float)))
 
     # ── Header ────────────────────────────────────────────────────────────────
-    sep = _separator("-")
-    header = (
-        f"{'Phase':<{_W_PHASE}} | "
-        f"{'FP16 (s)':>{_W_TIME}} | "
-        f"{'BF16 (s)':>{_W_TIME}} | "
-        f"{'Faster':^{_W_FASTER}} | "
-        f"{'Speedup':>{_W_SPEEDUP}}"
+    hdr = (
+        f"{'Phase':<{W_PHASE}} | "
+        f"{'FP16 (s)':>{W_FP16}} | "
+        f"{'BF16 (s)':>{W_BF16}} | "
+        f"{'Faster':^{W_FASTER}} | "
+        f"{'Speedup':>{W_SPEEDUP}}"
     )
+    sep = "-" * len(hdr)
     print()
+    print(hdr)
     print(sep)
-    print(header)
-    print(sep)
 
-    # ── Data rows ─────────────────────────────────────────────────────────────
-    for key, label in _PHASE_KEYS:
-        # Insert a separator before the TOTAL row.
-        if key == "t_total":
-            print(sep)
+    # ── Phase rows ────────────────────────────────────────────────────────────
+    fp16_phase_sum = 0.0
+    bf16_phase_sum = 0.0
 
-        fp16_val: float | None = fp16_data.get(key)
-        bf16_val: float | None = bf16_data.get(key)
+    for phase in phases:
+        fp16_val = float(fp16_data.get(phase, 0.0))
+        bf16_val = float(bf16_data.get(phase, 0.0))
+        fp16_phase_sum += fp16_val
+        bf16_phase_sum += bf16_val
 
-        # Determine which precision was faster and by how much.
-        if fp16_val is not None and bf16_val is not None and fp16_val > 0:
-            if bf16_val < fp16_val:
-                faster_tag = "BF16"
-                pct = (fp16_val - bf16_val) / fp16_val * 100.0
-                speedup_str = f"+{pct:.2f} %"
-            elif fp16_val < bf16_val:
-                faster_tag = "FP16"
-                pct = (bf16_val - fp16_val) / bf16_val * 100.0
-                speedup_str = f"+{pct:.2f} %"
-            else:
-                faster_tag = "TIE"
-                speedup_str = "  0.00 %"
+        diff = abs(fp16_val - bf16_val)
+        denom = max(fp16_val, bf16_val, 1e-9)
+        pct = diff / denom * 100.0
+
+        if bf16_val < fp16_val:
+            faster = "BF16"
+        elif fp16_val < bf16_val:
+            faster = "FP16"
         else:
-            faster_tag = "N/A"
-            speedup_str = "N/A"
+            faster = "TIE"
 
-        row = (
-            f"{label:<{_W_PHASE}} | "
-            f"{_fmt_time(fp16_val):>{_W_TIME}} | "
-            f"{_fmt_time(bf16_val):>{_W_TIME}} | "
-            f"{faster_tag:^{_W_FASTER}} | "
-            f"{speedup_str:>{_W_SPEEDUP}}"
+        print(
+            f"{phase:<{W_PHASE}} | "
+            f"{fp16_val:>{W_FP16}.3f} | "
+            f"{bf16_val:>{W_BF16}.3f} | "
+            f"{faster:^{W_FASTER}} | "
+            f"{pct:>{W_SPEEDUP - 2}.2f} %"
         )
-        print(row)
 
+    # ── Total summary row ─────────────────────────────────────────────────────
+    print(sep)
+
+    fp16_total = float(fp16_data.get("total", fp16_phase_sum))
+    bf16_total = float(bf16_data.get("total", bf16_phase_sum))
+
+    diff = abs(fp16_total - bf16_total)
+    denom = max(fp16_total, bf16_total, 1e-9)
+    pct = diff / denom * 100.0
+
+    if bf16_total < fp16_total:
+        faster = "BF16"
+    elif fp16_total < bf16_total:
+        faster = "FP16"
+    else:
+        faster = "TIE"
+
+    print(
+        f"{'Total':<{W_PHASE}} | "
+        f"{fp16_total:>{W_FP16}.3f} | "
+        f"{bf16_total:>{W_BF16}.3f} | "
+        f"{faster:^{W_FASTER}} | "
+        f"{pct:>{W_SPEEDUP - 2}.2f} %"
+    )
     print(sep)
     print()
 
@@ -637,7 +605,7 @@ def main() -> None:
 
     # ── Verify / comparison mode ──────────────────────────────────────────────
     if args.verify:
-        print_comparison(args)
+        print_comparison(str(args.output_dir))
         sys.exit(0)
 
     # ── Resolve output paths ──────────────────────────────────────────────────
