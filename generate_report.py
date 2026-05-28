@@ -29,13 +29,10 @@ def load_and_compare_timings(
     with open(bf16_path, encoding="utf-8") as fh:
         bf16_data = json.load(fh)
 
-    phases = ["Model Loading", "Preprocessing", "Denoising/Generation",
-              "Postprocessing", "Total"]
-
     rows: list[dict] = []
-    for phase in phases:
-        fp16_time = fp16_data.get(phase, 0.0)
-        bf16_time = bf16_data.get(phase, 0.0)
+    for phase, json_key in _PHASE_KEYS:
+        fp16_time = fp16_data.get(json_key, 0.0)
+        bf16_time = bf16_data.get(json_key, 0.0)
         diff = fp16_time - bf16_time
         denom = max(fp16_time, bf16_time)
         pct = (abs(diff) / denom) * 100.0 if denom != 0 else 0.0
