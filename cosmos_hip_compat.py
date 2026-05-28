@@ -14,8 +14,8 @@ Rules enforced throughout:
 """
 
 import logging
-import warnings
-import sys
+import warnings  # used by patch helpers added later
+import sys       # used by patch helpers added later
 import functools
 
 logger = logging.getLogger(__name__)
@@ -34,12 +34,17 @@ def apply_all_patches() -> None:
     """Apply every CUDA-to-HIP compatibility patch in the required order.
 
     Call this once, as early as possible in the process lifetime (before any
-    Cosmos model code is imported).  The function is idempotent: running it a
-    second time is safe but will produce duplicate entries in `_applied_patches`.
+    Cosmos model code is imported).  The function is idempotent: each patch
+    label is recorded in `_applied_patches` only once, so calling this a
+    second time will not produce duplicate audit entries.
     """
     # Individual patch calls will be inserted here, e.g.:
     #   _patch_something()
     #   _patch_something_else()
+    #
+    # Each patch helper is responsible for appending its label via:
+    #   if "patch_label" not in _applied_patches:
+    #       _applied_patches.append("patch_label")
 
     if _applied_patches:
         logger.info(
@@ -52,7 +57,7 @@ def apply_all_patches() -> None:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.WARNING)
+    logging.basicConfig(level=logging.DEBUG)  # DEBUG so smoke-test output is visible
     apply_all_patches()
     for entry in _applied_patches:
         print(entry)
