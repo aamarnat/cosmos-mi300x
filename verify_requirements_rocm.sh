@@ -1,119 +1,114 @@
 #!/usr/bin/env bash
-# verify_requirements_rocm.sh
-# Validates that requirements_rocm.txt meets all ROCm-compat acceptance criteria.
-# Usage: bash verify_requirements_rocm.sh [path/to/requirements_rocm.txt]
-# Exit code: 0 = all checks passed, 1 = one or more checks failed.
+# verify_requirements_rocm.sh — validate requirements_rocm.txt meets all acceptance criteria
+set -uo pipefail
 
-set -euo pipefail
+REQFILE="${1:-requirements_rocm.txt}"
 
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
-TARGET="${1:-requirements_rocm.txt}"
-PASS=0
-FAIL=0
+PASSED=0
+FAILED=0
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-pass() { echo "PASS: $*"; (( PASS++ )) || true; }
-fail() { echo "FAIL: $*"; (( FAIL++ )) || true; }
+pass() { echo "PASS: $1"; (( PASSED++ )); }
+fail() { echo "FAIL: $1"; (( FAILED++ )); }
 
-# ---------------------------------------------------------------------------
-# 1. File exists
-# ---------------------------------------------------------------------------
-if [[ -f "$TARGET" ]]; then
+# -----------------------------------------------------------------------
+# 1. Check file exists
+# -----------------------------------------------------------------------
+if [[ -f "$REQFILE" ]]; then
     pass "requirements_rocm.txt exists"
 else
-    fail "requirements_rocm.txt not found (looked for: $TARGET)"
+    fail "not found"
+    # Nothing else to check — bail out early.
     echo ""
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    echo "SUMMARY  passed=0  failed=1  →  OVERALL: FAIL"
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo "===== SUMMARY ====="
+    echo "Passed: $PASSED / $(( PASSED + FAILED ))"
+    echo "Failed: $FAILED / $(( PASSED + FAILED ))"
+    echo "Overall: FAIL"
     exit 1
 fi
 
-# ---------------------------------------------------------------------------
-# 2. No active (uncommented) nvidia-* packages
-# ---------------------------------------------------------------------------
-active_nvidia=$(grep -E '^[^#]*nvidia-' "$TARGET" || true)
-if [[ -z "$active_nvidia" ]]; then
-    pass "no active nvidia-* packages"
+# -----------------------------------------------------------------------
+# 2. Check no nvidia-* packages are active (uncommented)
+# -----------------------------------------------------------------------
+if grep -qE '^[^#]*nvidia-' "$REQFILE"; then
+    fail "found active nvidia-* packages"
 else
-    fail "found active nvidia-* packages:"
-    echo "$active_nvidia" | sed 's/^/       /'
+    pass "no active nvidia-* packages"
 fi
 
-# ---------------------------------------------------------------------------
-# 3. flash-attn has an explanatory comment
-# ---------------------------------------------------------------------------
-# Expect at least one line that is a comment AND mentions flash-attn.
-flash_commented=$(grep -iE '^[[:space:]]*#.*flash.attn' "$TARGET" || true)
-if [[ -n "$flash_commented" ]]; then
+# -----------------------------------------------------------------------
+# 3. Check flash-attn has explanatory comment
+# -----------------------------------------------------------------------
+# We look for a commented line that mentions flash-attn/flash_attn AND
+# contains some explanatory text (more than just the bare package name).
+if grep -iE '^#.*flash.attn' "$REQFILE" | grep -qiE '(removed|cuda|rocm|build|fork|install|not)'; then
     pass "flash-attn has explanatory comment"
 else
-    fail "flash-attn: no commented explanation found (expected a '# flash-attn: ...' line)"
+    fail "flash-attn missing explanatory comment"
 fi
 
-# ---------------------------------------------------------------------------
-# 4. xformers has an explanatory comment
-# ---------------------------------------------------------------------------
-xformers_commented=$(grep -iE '^[[:space:]]*#.*xformers' "$TARGET" || true)
-if [[ -n "$xformers_commented" ]]; then
+# -----------------------------------------------------------------------
+# 4. Check xformers has explanatory comment
+# -----------------------------------------------------------------------
+if grep -iE '^#.*xformers' "$REQFILE" | grep -qiE '(removed|cuda|rocm|build|source|omit|not)'; then
     pass "xformers has explanatory comment"
 else
-    fail "xformers: no commented explanation found (expected a '# xformers: ...' line)"
+    fail "xformers missing explanatory comment"
 fi
 
-# ---------------------------------------------------------------------------
-# 5. triton handling — commented out with explanation OR pinned to a ROCm fork
-# ---------------------------------------------------------------------------
-# Accept either:
-#   a) a comment line mentioning triton (explaining it was replaced/removed), OR
-#   b) an active install of a ROCm triton variant (pytorch-triton-rocm, triton-rocm, etc.)
-triton_comment=$(grep -iE '^[[:space:]]*#.*triton' "$TARGET" || true)
-triton_active_rocm=$(grep -iE '^[^#]*(pytorch-triton-rocm|triton-rocm|triton.*rocm|rocm.*triton)' "$TARGET" || true)
+# -----------------------------------------------------------------------
+# 5. Check triton handling
+#    Either: (a) commented out with an explanation, OR
+#            (b) pinned to a ROCm fork (e.g. pytorch-triton-rocm, triton-rocm)
+# -----------------------------------------------------------------------
+triton_ok=0
 
-if [[ -n "$triton_comment" || -n "$triton_active_rocm" ]]; then
-    pass "triton handling is correct (commented with explanation or pinned to ROCm fork)"
+# (a) Commented-out triton with explanation
+if grep -iE '^#.*triton' "$REQFILE" | grep -qiE '(removed|cuda|rocm|replaced|upstream|build|fork)'; then
+    triton_ok=1
+fi
+
+# (b) Active ROCm triton fork package
+if grep -qiE '^[^#]*(triton-rocm|pytorch-triton-rocm)' "$REQFILE"; then
+    triton_ok=1
+fi
+
+if (( triton_ok )); then
+    pass "triton handling correct (commented with explanation and/or ROCm fork pinned)"
 else
-    fail "triton: neither commented out with explanation nor pinned to a ROCm fork"
+    fail "triton handling incorrect — expected comment with explanation or ROCm fork pin"
 fi
 
-# ---------------------------------------------------------------------------
-# 6. Header block mentions ROCm
-# ---------------------------------------------------------------------------
-# Check the first 10 lines for 'ROCm' or 'rocm'.
-header_rocm=$(head -10 "$TARGET" | grep -iE 'rocm' || true)
-if [[ -n "$header_rocm" ]]; then
-    pass "header block contains ROCm indicator"
+# -----------------------------------------------------------------------
+# 6. Check header block exists (first 5 lines mention ROCm/rocm)
+# -----------------------------------------------------------------------
+if head -n 5 "$REQFILE" | grep -qi 'rocm'; then
+    pass "header block references ROCm"
 else
-    fail "header block (first 10 lines) does not mention 'ROCm' — file may not be the patched variant"
+    fail "header block does not reference ROCm — file may not be properly marked as patched"
 fi
 
-# ---------------------------------------------------------------------------
-# 7. File is not empty and has reasonable content (≥ 5 lines)
-# ---------------------------------------------------------------------------
-line_count=$(wc -l < "$TARGET")
+# -----------------------------------------------------------------------
+# 7. Check file is not empty and has reasonable content (≥ 5 lines)
+# -----------------------------------------------------------------------
+line_count=$(wc -l < "$REQFILE")
 if (( line_count >= 5 )); then
-    pass "file has reasonable content ($line_count lines, minimum is 5)"
+    pass "file has $line_count lines (≥ 5 required)"
 else
-    fail "file has only $line_count line(s) — expected at least 5"
+    fail "file has only $line_count lines (expected ≥ 5)"
 fi
 
-# ---------------------------------------------------------------------------
+# -----------------------------------------------------------------------
 # 8. Final summary
-# ---------------------------------------------------------------------------
-total=$(( PASS + FAIL ))
+# -----------------------------------------------------------------------
+total=$(( PASSED + FAILED ))
 echo ""
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-printf "SUMMARY  passed=%d  failed=%d  total=%d\n" "$PASS" "$FAIL" "$total"
-if (( FAIL == 0 )); then
-    echo "OVERALL: PASS ✓"
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "===== SUMMARY ====="
+echo "Passed: $PASSED / $total"
+echo "Failed: $FAILED / $total"
+if (( FAILED == 0 )); then
+    echo "Overall: PASS"
     exit 0
 else
-    echo "OVERALL: FAIL ✗"
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo "Overall: FAIL"
     exit 1
 fi
