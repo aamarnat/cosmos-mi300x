@@ -171,6 +171,9 @@ DTYPE_MAP: dict[str, torch.dtype] = {
     "bf16": torch.bfloat16,
 }
 
+# Module-level timing accumulator (populated by TimingSection instances)
+timings: dict[str, float] = {}
+
 
 # ---------------------------------------------------------------------------
 # load_model
@@ -229,10 +232,3 @@ def load_model(device: str, dtype: torch.dtype, checkpoint_dir: str) -> object:
         pipeline.model.model.eval()
 
     return pipeline
-
-
-# ---------------------------------------------------------------------------
-# Module-level timing accumulator (populated by TimingSection instances)
-# ---------------------------------------------------------------------------
-
-timings: dict[str, float] = {}
