@@ -21,7 +21,7 @@ parser.add_argument("--precision", default="bf16", choices=sorted(PRECISION_CHOI
                     help="Precision (default: bf16).")
 args = parser.parse_args()
 
-DTYPE = torch.bfloat16
+DTYPE = PRECISION_CHOICES[args.precision]
 
 print(f"[INFO] Loading input tensor from: {args.input}")
 
