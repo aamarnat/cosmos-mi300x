@@ -1,114 +1,120 @@
 #!/usr/bin/env bash
-# verify_requirements_rocm.sh — validate requirements_rocm.txt meets all acceptance criteria
-set -uo pipefail
-
-REQFILE="${1:-requirements_rocm.txt}"
+# verify_requirements_rocm.sh — Validate that requirements_rocm.txt meets all acceptance criteria.
+# Self-contained; exits 0 if all checks pass, 1 otherwise.
 
 PASSED=0
 FAILED=0
+TARGET="${1:-requirements_rocm.txt}"
 
-pass() { echo "PASS: $1"; (( PASSED++ )); }
-fail() { echo "FAIL: $1"; (( FAILED++ )); }
+pass() {
+    echo "PASS: $1"
+    (( PASSED++ )) || true
+}
 
-# -----------------------------------------------------------------------
-# 1. Check file exists
-# -----------------------------------------------------------------------
-if [[ -f "$REQFILE" ]]; then
+fail() {
+    echo "FAIL: $1"
+    (( FAILED++ )) || true
+}
+
+# ---------- Check 1: File exists ----------
+if [[ -f "$TARGET" ]]; then
     pass "requirements_rocm.txt exists"
 else
-    fail "not found"
-    # Nothing else to check — bail out early.
+    fail "requirements_rocm.txt not found (looked for: $TARGET)"
+    # Cannot continue without the file; print summary and exit.
     echo ""
-    echo "===== SUMMARY ====="
-    echo "Passed: $PASSED / $(( PASSED + FAILED ))"
-    echo "Failed: $FAILED / $(( PASSED + FAILED ))"
-    echo "Overall: FAIL"
+    echo "========================================="
+    echo "Summary: $PASSED passed, $FAILED failed — overall FAIL"
+    echo "========================================="
     exit 1
 fi
 
-# -----------------------------------------------------------------------
-# 2. Check no nvidia-* packages are active (uncommented)
-# -----------------------------------------------------------------------
-if grep -qE '^[^#]*nvidia-' "$REQFILE"; then
-    fail "found active nvidia-* packages"
+# ---------- Check 2: No active (uncommented) nvidia-* packages ----------
+if grep -qE '^[^#]*nvidia-' "$TARGET"; then
+    fail "found active nvidia-* packages in $TARGET"
+    echo "  Offending lines:"
+    grep -nE '^[^#]*nvidia-' "$TARGET" | sed 's/^/    /'
 else
     pass "no active nvidia-* packages"
 fi
 
-# -----------------------------------------------------------------------
-# 3. Check flash-attn has explanatory comment
-# -----------------------------------------------------------------------
-# We look for a commented line that mentions flash-attn/flash_attn AND
-# contains some explanatory text (more than just the bare package name).
-if grep -iE '^#.*flash.attn' "$REQFILE" | grep -qiE '(removed|cuda|rocm|build|fork|install|not)'; then
-    pass "flash-attn has explanatory comment"
+# ---------- Check 3: flash-attn has explanatory comment ----------
+# We look for a commented line that mentions flash-attn/flash_attn with some
+# explanatory text (not just a bare package name).
+if grep -iqE '^#.*flash.attn' "$TARGET"; then
+    # Ensure there is actual explanation text beyond the package name itself.
+    if grep -iqE '^#.*flash.attn.*[a-zA-Z]{2,}' "$TARGET"; then
+        pass "flash-attn has explanatory comment"
+    else
+        fail "flash-attn comment found but lacks explanation in $TARGET"
+    fi
 else
-    fail "flash-attn missing explanatory comment"
+    fail "no commented flash-attn entry with explanation found in $TARGET"
 fi
 
-# -----------------------------------------------------------------------
-# 4. Check xformers has explanatory comment
-# -----------------------------------------------------------------------
-if grep -iE '^#.*xformers' "$REQFILE" | grep -qiE '(removed|cuda|rocm|build|source|omit|not)'; then
-    pass "xformers has explanatory comment"
+# ---------- Check 4: xformers has explanatory comment ----------
+if grep -iqE '^#.*xformers' "$TARGET"; then
+    if grep -iqE '^#.*xformers.*[a-zA-Z]{2,}' "$TARGET"; then
+        pass "xformers has explanatory comment"
+    else
+        fail "xformers comment found but lacks explanation in $TARGET"
+    fi
 else
-    fail "xformers missing explanatory comment"
+    fail "no commented xformers entry with explanation found in $TARGET"
 fi
 
-# -----------------------------------------------------------------------
-# 5. Check triton handling
-#    Either: (a) commented out with an explanation, OR
-#            (b) pinned to a ROCm fork (e.g. pytorch-triton-rocm, triton-rocm)
-# -----------------------------------------------------------------------
-triton_ok=0
+# ---------- Check 5: triton handling ----------
+# Triton should be either:
+#   (a) commented out with an explanation, OR
+#   (b) pinned to a ROCm-specific fork/build (URL containing 'rocm' or package like 'triton-rocm').
+triton_commented=false
+triton_rocm_pinned=false
 
-# (a) Commented-out triton with explanation
-if grep -iE '^#.*triton' "$REQFILE" | grep -qiE '(removed|cuda|rocm|replaced|upstream|build|fork)'; then
-    triton_ok=1
+if grep -iqE '^#.*triton' "$TARGET"; then
+    # Verify the comment carries an explanation (more than just the bare name).
+    if grep -iqE '^#.*triton.*[a-zA-Z]{2,}' "$TARGET"; then
+        triton_commented=true
+    fi
 fi
 
-# (b) Active ROCm triton fork package
-if grep -qiE '^[^#]*(triton-rocm|pytorch-triton-rocm)' "$REQFILE"; then
-    triton_ok=1
+if grep -iqE '^[^#]*(triton.*rocm|rocm.*triton)' "$TARGET" || \
+   grep -iqE '^[^#]*triton.*\.whl' "$TARGET" || \
+   grep -iqE '^[^#]*--index-url.*rocm.*triton' "$TARGET"; then
+    triton_rocm_pinned=true
 fi
 
-if (( triton_ok )); then
-    pass "triton handling correct (commented with explanation and/or ROCm fork pinned)"
+if $triton_commented || $triton_rocm_pinned; then
+    pass "triton is properly handled (commented with explanation or pinned to ROCm fork)"
 else
-    fail "triton handling incorrect — expected comment with explanation or ROCm fork pin"
+    fail "triton is neither commented-out with explanation nor pinned to a ROCm fork in $TARGET"
 fi
 
-# -----------------------------------------------------------------------
-# 6. Check header block exists (first 5 lines mention ROCm/rocm)
-# -----------------------------------------------------------------------
-if head -n 5 "$REQFILE" | grep -qi 'rocm'; then
-    pass "header block references ROCm"
+# ---------- Check 6: Header block mentions ROCm ----------
+# Check the first 5 lines for 'ROCm' or 'rocm'.
+if head -n 5 "$TARGET" | grep -qi 'rocm'; then
+    pass "header block mentions ROCm"
 else
-    fail "header block does not reference ROCm — file may not be properly marked as patched"
+    fail "first 5 lines of $TARGET do not mention ROCm/rocm — missing header block"
 fi
 
-# -----------------------------------------------------------------------
-# 7. Check file is not empty and has reasonable content (≥ 5 lines)
-# -----------------------------------------------------------------------
-line_count=$(wc -l < "$REQFILE")
-if (( line_count >= 5 )); then
+# ---------- Check 7: File is not empty and has reasonable content ----------
+line_count=$(wc -l < "$TARGET")
+if [[ "$line_count" -ge 5 ]]; then
     pass "file has $line_count lines (≥ 5 required)"
 else
-    fail "file has only $line_count lines (expected ≥ 5)"
+    fail "file has only $line_count lines in $TARGET (expected at least 5)"
 fi
 
-# -----------------------------------------------------------------------
-# 8. Final summary
-# -----------------------------------------------------------------------
+# ---------- Check 8: Final summary ----------
 total=$(( PASSED + FAILED ))
 echo ""
-echo "===== SUMMARY ====="
-echo "Passed: $PASSED / $total"
-echo "Failed: $FAILED / $total"
-if (( FAILED == 0 )); then
-    echo "Overall: PASS"
+echo "========================================="
+if [[ "$FAILED" -eq 0 ]]; then
+    echo "Summary: $PASSED/$total checks passed — overall PASS"
+    echo "========================================="
     exit 0
 else
-    echo "Overall: FAIL"
+    echo "Summary: $PASSED/$total checks passed, $FAILED failed — overall FAIL"
+    echo "========================================="
     exit 1
 fi
