@@ -39,12 +39,13 @@ def preprocess_input(
         A 5-D ``(B, C, T, H, W)`` tensor on *device* with *dtype*.
 
     Raises:
-        ValueError: If *input_path* does not exist or does not end with
-                    ``.pt``, or if the loaded tensor is not 4-D or 5-D.
+        FileNotFoundError: If *input_path* does not exist on disk.
+        ValueError: If *input_path* does not end with ``.pt``, or if
+                    the loaded tensor is not 4-D or 5-D.
     """
     # 1. Validate path.
     if not os.path.exists(input_path):
-        raise ValueError(f"Input file not found: {input_path!r}")
+        raise FileNotFoundError(f"Input file not found: {input_path!r}")
     if not input_path.endswith(".pt"):
         raise ValueError(f"Expected a .pt file, got: {input_path!r}")
 
