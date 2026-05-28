@@ -40,7 +40,7 @@ def main() -> None:
     check("syntax", result.returncode == 0,
           result.stderr.strip() if result.returncode else "")
 
-    # 2. lint (non-fatal, always PASS)
+    # 2. lint (non-fatal, always PASS — warnings printed for info only)
     lint = subprocess.run(
         ["flake8", target, "--max-line-length=120"],
         capture_output=True, text=True,
@@ -48,8 +48,7 @@ def main() -> None:
     if lint.stdout.strip():
         for ln in lint.stdout.strip().splitlines():
             print(f"  [lint] {ln}")
-    print("[PASS] lint")
-    passed += 1
+    check("lint", True)
 
     # 3. dry_run_help
     help_result = subprocess.run(
