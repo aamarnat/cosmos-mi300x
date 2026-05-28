@@ -10,7 +10,6 @@ Usage
         --width 1024 \
         --height 576
 """
-from __future__ import annotations
 
 import argparse
 import time
@@ -22,6 +21,7 @@ from preprocess_pipeline import preprocess_image
 
 
 def _build_parser() -> argparse.ArgumentParser:
+    """Create the argument parser for the preprocessing CLI."""
     parser = argparse.ArgumentParser(
         description="Preprocess an image into a GPU tensor (.pt).",
     )
@@ -57,7 +57,7 @@ if __name__ == "__main__":
 
     # 2. Synchronize GPU, then start the timer.
     torch.cuda.synchronize()
-    t_start = time.perf_counter()
+    start = time.perf_counter()
 
     # 3. Run preprocessing.
     tensor = preprocess_image(
@@ -68,11 +68,11 @@ if __name__ == "__main__":
 
     # 4. Synchronize GPU, stop the timer, and report elapsed time.
     torch.cuda.synchronize()
-    elapsed = time.perf_counter() - t_start
-    print(f"Preprocessing completed in {elapsed:.4f}s")
+    elapsed = time.perf_counter() - start
+    print(f"Preprocessing took {elapsed:.4f}s")
 
     # 5. Save tensor to disk.
     torch.save(tensor, args.output_path)
 
     # 6. Print confirmation.
-    print(f"Saved tensor to {args.output_path}  shape={tuple(tensor.shape)}  dtype={tensor.dtype}")
+    print(f"Saved {tensor.shape} {tensor.dtype} tensor to {args.output_path}")
