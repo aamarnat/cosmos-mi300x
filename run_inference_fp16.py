@@ -116,9 +116,9 @@ if __name__ == "__main__":
     dtype = torch.float16 if args.precision == "fp16" else torch.bfloat16
 
     t_total = time.perf_counter()
-    model        = _timed("model_loading_s",  stage_model_loading,  args, dtype)
+    pipeline     = _timed("model_loading_s",  stage_model_loading,  args, dtype)
     input_tensor = _timed("preprocessing_s",  stage_preprocessing,  args)
-    frames       = _timed("denoising_s",      stage_denoising,      args, model, input_tensor)
+    frames       = stage_denoising(args, pipeline, input_tensor)
     _            = _timed("postprocessing_s",  stage_postprocessing, args, frames)
     timings["total_s"] = time.perf_counter() - t_total
 
