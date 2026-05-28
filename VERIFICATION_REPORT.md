@@ -61,7 +61,7 @@ shape   : (1, 3, 480, 640)
 dtype   : torch.float16
 min     : -0.662598
 max     : 1.000000
-elapsed : 0.0735s
+elapsed : 0.0678s
 ```
 
 ## Failures
