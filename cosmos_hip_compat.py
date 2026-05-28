@@ -50,9 +50,14 @@ def safe_autocast(dtype: torch.dtype = torch.float16, enabled: bool = True):
             yield
         return
     except (AttributeError, RuntimeError) as exc:
-        logger.debug(
+        # Older PyTorch+ROCm/HIP builds either lack torch.amp entirely
+        # (AttributeError) or reject the 'cuda' device string at runtime
+        # (RuntimeError).  Rather than propagating, we fall back to the
+        # legacy API so callers are not broken by the build version.
+        # Logged at WARNING because the fallback may alter numerical semantics.
+        logger.warning(
             'cosmos_hip_compat: torch.amp.autocast failed (%s: %s); '
-            'trying legacy API next.',
+            'falling back to legacy cuda.amp API — numerical semantics may differ.',
             type(exc).__name__, exc,
         )
 
@@ -78,7 +83,8 @@ def safe_autocast(dtype: torch.dtype = torch.float16, enabled: bool = True):
 
 def _patch_autocast() -> None:
     """Verify ``safe_autocast`` is importable/callable and register the patch."""
-    # Confirm that the symbol is present in this module and is callable.
+    # assert is a no-op under -O; use explicit RuntimeError so this guard
+    # is never silently elided in optimised builds.
     if not callable(safe_autocast):
         raise RuntimeError("safe_autocast must be callable")
     if 'safe_autocast' not in _applied_patches:
