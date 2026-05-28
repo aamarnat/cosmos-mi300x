@@ -1,56 +1,36 @@
-"""Triton stub patch for ROCm/HIP environments where triton is unavailable.
+"""Triton stub-patching for ROCm builds where Triton is unavailable."""
 
-When Triton is not installed (common on ROCm builds), this module registers
-lightweight stub modules in ``sys.modules`` so that ``import triton`` and
-``import triton.language`` succeed without error.  Any actual *call* to a
-Triton JIT kernel raises a descriptive ``RuntimeError``.
-"""
-
-import functools
 import sys
 import types
+import functools
+
+
+def _triton_is_available():
+    """Check whether Triton is fully usable on this ROCm build.
+
+    Both 'triton' and 'triton.language' are probed because partial
+    installations exist where 'import triton' succeeds but
+    'triton.language' is broken or missing.  A partial install must
+    be treated as unavailable to avoid silent failures at kernel
+    dispatch time.
+    """
+    try:
+        import triton
+        import triton.language
+        return True
+    except (ImportError, ModuleNotFoundError):
+        return False
 
 
 def patch_triton_kernels():
     """Patch triton modules with error-raising stubs when Triton is not available on ROCm."""
 
-    # ------------------------------------------------------------------
-    # 1. Check if triton is importable and functional on ROCm.
-    # ------------------------------------------------------------------
-    try:
-        import triton            # noqa: F401
-        import triton.language   # noqa: F401
+    # Step 3a — Early return if Triton is genuinely available.
+    if _triton_is_available():
         return []
-    except Exception:
-        pass
 
-    # ------------------------------------------------------------------
-    # 2. triton is NOT available — build stub modules.
-    # ------------------------------------------------------------------
-
-    # --- triton stub --------------------------------------------------
-    triton_stub = types.ModuleType("triton")
-    triton_stub.__package__ = "triton"
-    triton_stub.__path__ = []  # mark as package
-
-    def jit(fn):
-        """Stub @triton.jit — raises RuntimeError on call since Triton is unavailable."""
-
-        @functools.wraps(fn)
-        def wrapper(*args, **kwargs):
-            raise RuntimeError(
-                f"Triton JIT kernel '{fn.__name__}' is not available on this "
-                "ROCm build; falling back to eager PyTorch ops"
-            )
-
-        return wrapper
-
-    triton_stub.jit = jit
-
-    # --- triton.language stub -----------------------------------------
+    # Step 3b — Build triton.language stub.
     tl_stub = types.ModuleType("triton.language")
-    tl_stub.__package__ = "triton"
-    tl_stub.__path__ = []
 
     def _tl_getattr(name):
         """Stub triton.language — all attributes resolve to no-ops since Triton is unavailable."""
@@ -58,11 +38,27 @@ def patch_triton_kernels():
 
     tl_stub.__getattr__ = _tl_getattr
 
-    # --- Wire language as sub-module of triton stub -------------------
+    # Step 3c — Build triton stub.
+    triton_stub = types.ModuleType("triton")
+
+    def jit(fn):
+        """Stub @triton.jit — raises RuntimeError on call since Triton is unavailable."""
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            raise RuntimeError(
+                f"Triton JIT kernel '{fn.__name__}' is not available on this"
+                f" ROCm build; falling back to eager PyTorch ops"
+            )
+
+        return wrapper
+
+    triton_stub.jit = jit
     triton_stub.language = tl_stub
 
-    # --- Register in sys.modules --------------------------------------
+    # Step 3d — Register in sys.modules.
     sys.modules["triton"] = triton_stub
     sys.modules["triton.language"] = tl_stub
 
+    # Step 3e — Return list of patched module names.
     return ["triton (stub)", "triton.language (stub)"]
