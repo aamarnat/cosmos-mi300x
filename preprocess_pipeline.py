@@ -34,15 +34,3 @@ def preprocess_image(
     tensor = tensor.to(_PRECISION_MAP[precision])
     # 5. Move to GPU
     return tensor.cuda()
-
-
-if __name__ == "__main__":  # pragma: no cover — thin CLI wrapper
-    import argparse, pathlib
-    ap = argparse.ArgumentParser(description="Preprocess an image to a .pt tensor.")
-    ap.add_argument("image", help="Path to source image")
-    ap.add_argument("--precision", default="fp32", choices=sorted(_PRECISION_MAP))
-    ap.add_argument("--output-path", default="preprocessed.pt", help="Destination .pt file")
-    args = ap.parse_args()
-    t = preprocess_image(Image.open(args.image).convert("RGB"), precision=args.precision)
-    torch.save(t, pathlib.Path(args.output_path))
-    print(f"Saved {tuple(t.shape)} {t.dtype} tensor → {args.output_path}")
