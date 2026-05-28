@@ -5,8 +5,10 @@ import numpy as np
 import torch
 from PIL import Image
 
-_PRECISION_MAP: dict[str, torch.dtype] = {
-    "fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32,
+PRECISION_MAP: dict[str, torch.dtype] = {
+    "fp16": torch.float16,
+    "bf16": torch.bfloat16,
+    "fp32": torch.float32,
 }
 
 
@@ -16,21 +18,20 @@ def preprocess_image(
     precision: str = "fp32",
 ) -> torch.Tensor:
     """Resize, normalise, and upload a PIL image to GPU as a ``(1,C,H,W)`` tensor."""
-    # 1. Resize
-    width, height = target_size
-    pil_image = pil_image.resize((width, height), Image.LANCZOS)
-    # 2. Numpy float32, scale [0,255] → [-1,1]
+    # 1. Resize to (width, height) using LANCZOS filter.
+    pil_image = pil_image.resize((target_size[0], target_size[1]), Image.LANCZOS)
+    # 2. Convert to numpy float32 and rescale [0, 255] → [-1, 1].
     arr = np.array(pil_image, dtype=np.float32) / 127.5 - 1.0
-    # 3. Tensor with shape (1, C, H, W)
+    # 3. Convert to torch tensor and rearrange to (1, C, H, W).
     tensor = torch.from_numpy(arr)
-    if tensor.ndim == 2:                    # grayscale → add channel dim
+    if tensor.ndim == 2:  # grayscale edge-case: add channel dim
         tensor = tensor.unsqueeze(-1)
     tensor = tensor.permute(2, 0, 1).unsqueeze(0)
-    # 4. Cast to requested precision
-    if precision not in _PRECISION_MAP:
+    # 4. Resolve precision string → torch dtype and cast.
+    if precision not in PRECISION_MAP:
         raise ValueError(
-            f"Unknown precision {precision!r}; expected one of {sorted(_PRECISION_MAP)}"
+            f"Unknown precision {precision!r}; valid options: {sorted(PRECISION_MAP)}"
         )
-    tensor = tensor.to(_PRECISION_MAP[precision])
-    # 5. Move to GPU
+    tensor = tensor.to(PRECISION_MAP[precision])
+    # 5. Move to GPU and return.
     return tensor.cuda()
