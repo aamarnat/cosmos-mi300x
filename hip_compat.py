@@ -156,6 +156,75 @@ def _patch_xformers() -> None:
 
 
 # ---------------------------------------------------------------------------
+# autocast shim (~40 lines)
+# ---------------------------------------------------------------------------
+
+def _patch_autocast() -> None:
+    """Monkey-patch ``torch.cuda.amp.autocast`` on ROCm or when deprecated.
+
+    **Why this patch is needed:** ROCm builds may not register the old-style
+    ``torch.cuda.amp.autocast`` properly — the CUDA-specific alias can be a
+    no-op or raise a ``DeprecationWarning`` (and eventually an error) on HIP.
+    The canonical API since PyTorch 2.x is ``torch.amp.autocast('cuda', ...)``.
+    We replace the old entry-point with a thin wrapper that delegates to the
+    new one, keeping downstream code that still calls the old path working
+    without modification.
+
+    Patch conditions (either is sufficient):
+    * ``torch.version.hip`` is not ``None`` — we are running on a ROCm build.
+    * Calling the old API triggers a ``DeprecationWarning``.
+    """
+    import warnings
+    try:
+        import torch
+    except ModuleNotFoundError:
+        return  # torch not installed; nothing to patch
+
+    # ------------------------------------------------------------------ #
+    # Decide whether we need to patch.                                    #
+    # ------------------------------------------------------------------ #
+    on_rocm = torch.version.hip is not None
+
+    old_api_deprecated = False
+    if not on_rocm:
+        # Probe the old API for deprecation warnings without actually
+        # entering an autocast context (device_type alone is enough).
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            try:
+                torch.cuda.amp.autocast()
+            except Exception:
+                pass  # errors are handled separately; we only care about warns
+        old_api_deprecated = any(
+            issubclass(w.category, DeprecationWarning) for w in caught
+        )
+
+    if not (on_rocm or old_api_deprecated):
+        return
+
+    # ------------------------------------------------------------------ #
+    # Build and install the thin wrapper.                                  #
+    # ------------------------------------------------------------------ #
+    _original_autocast = torch.amp.autocast  # new canonical API
+
+    class _AutocastROCmWrapper(_original_autocast):
+        """Thin ``torch.cuda.amp.autocast`` shim backed by ``torch.amp.autocast('cuda', ...)``."""
+
+        def __init__(self, enabled: bool = True, dtype=None, cache_enabled: bool = True):
+            kwargs = {"enabled": enabled, "cache_enabled": cache_enabled}
+            if dtype is not None:
+                kwargs["dtype"] = dtype
+            super().__init__("cuda", **kwargs)
+
+    torch.cuda.amp.autocast = _AutocastROCmWrapper
+
+    _log_patch(
+        "torch.cuda.amp.autocast",
+        "torch.amp.autocast('cuda', ...) [ROCm/deprecation shim]",
+    )
+
+
+# ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
 
@@ -167,6 +236,7 @@ def apply_all_patches() -> None:
     """
     _patch_flash_attn()
     _patch_xformers()
+    _patch_autocast()
 
 
 # ---------------------------------------------------------------------------
