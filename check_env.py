@@ -65,26 +65,20 @@ def check_rocm_version():
     1. Read the version file shipped inside the ROCm installation tree.
     2. Run ``rocminfo`` and parse the first line that mentions 'ROCm'.
 
-    A missing version is treated as informational (not a critical error)
-    because the host might not have ROCm installed at all.
+    This check is informational — it never causes a non-zero exit.
     """
     print_section("ROCm Version")
-
-    rocm_path = os.environ.get("ROCM_PATH", "/opt/rocm")
-
-    # --- method 1: version file -----------------------------------------
-    version_file = pathlib.Path(rocm_path) / ".info" / "version"
     try:
-        contents = version_file.read_text(encoding="utf-8").strip()
-        print(f"ROCm version (file) : {contents}")
-        return
-    except FileNotFoundError:
-        print(f"Version file not found: {version_file} — trying rocminfo …")
-    except OSError as exc:
-        print(f"WARNING: Could not read {version_file}: {exc} — trying rocminfo …")
+        rocm_path = os.environ.get("ROCM_PATH", "/opt/rocm")
+        version_file = pathlib.Path(rocm_path) / ".info" / "version"
 
-    # --- method 2: rocminfo output ---------------------------------------
-    try:
+        # --- method 1: version file -------------------------------------
+        if version_file.exists():
+            contents = version_file.read_text(encoding="utf-8").strip()
+            print(f"[INFO] ROCm version (from file): {contents}")
+            return
+
+        # --- method 2: rocminfo output -----------------------------------
         result = subprocess.run(
             ["rocminfo"],
             capture_output=True,
@@ -92,13 +86,12 @@ def check_rocm_version():
         )
         for line in result.stdout.splitlines():
             if "ROCm" in line:
-                print(f"ROCm version (rocminfo) : {line.strip()}")
+                print(f"[INFO] ROCm version (from rocminfo): {line.strip()}")
                 return
-        print("WARNING: rocminfo ran but contained no line mentioning 'ROCm'.")
-    except FileNotFoundError:
-        print("WARNING: 'rocminfo' executable not found.")
-    except OSError as exc:
-        print(f"WARNING: Could not run rocminfo: {exc}")
+
+        print("[WARN] Could not determine ROCm version")
+    except (OSError, FileNotFoundError, subprocess.SubprocessError):
+        print("[WARN] Could not determine ROCm version")
 
 
 def check_driver_version():
@@ -108,42 +101,32 @@ def check_driver_version():
     1. Run ``rocm-smi --version`` and print its stdout.
     2. Read the kernel sysfs file ``/sys/module/amdgpu/version``.
 
-    A missing driver version is treated as informational (not a critical
-    error) because the host might expose GPU access through other means.
+    This check is informational — it never causes a non-zero exit.
     """
     print_section("AMD GPU Driver Version")
-
-    # --- method 1: rocm-smi ---------------------------------------------
     try:
-        result = subprocess.run(
-            ["rocm-smi", "--version"],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode == 0:
-            print(f"rocm-smi --version output:\n{result.stdout.strip()}")
+        # --- method 1: rocm-smi -----------------------------------------
+        try:
+            result = subprocess.run(
+                ["rocm-smi", "--version"],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode == 0:
+                print(
+                    f"[INFO] rocm-smi version output:\n{result.stdout.strip()}"
+                )
+                return
+        except FileNotFoundError:
+            pass  # fall through to sysfs
+
+        # --- method 2: kernel sysfs -------------------------------------
+        sysfs_path = pathlib.Path("/sys/module/amdgpu/version")
+        if sysfs_path.exists():
+            contents = sysfs_path.read_text(encoding="utf-8").strip()
+            print(f"[INFO] amdgpu driver version (from sysfs): {contents}")
             return
-        print(
-            f"WARNING: rocm-smi exited with code {result.returncode} — "
-            "falling back to sysfs …"
-        )
-    except FileNotFoundError:
-        print("'rocm-smi' not found — falling back to sysfs …")
-    except OSError as exc:
-        print(f"WARNING: Could not run rocm-smi: {exc} — falling back to sysfs …")
 
-    # --- method 2: kernel sysfs -----------------------------------------
-    sysfs_path = pathlib.Path("/sys/module/amdgpu/version")
-    try:
-        contents = sysfs_path.read_text(encoding="utf-8").strip()
-        print(f"amdgpu kernel module version (sysfs) : {contents}")
-        return
-    except FileNotFoundError:
-        print(f"WARNING: sysfs entry not found: {sysfs_path}")
-    except OSError as exc:
-        print(f"WARNING: Could not read {sysfs_path}: {exc}")
-
-    print(
-        "WARNING: Driver version could not be determined by either "
-        "rocm-smi or the amdgpu sysfs entry. This is informational only."
-    )
+        print("[WARN] Could not determine amdgpu driver version")
+    except (OSError, FileNotFoundError, subprocess.SubprocessError):
+        print("[WARN] Could not determine amdgpu driver version")
