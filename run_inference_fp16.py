@@ -148,18 +148,68 @@ def main(args, dtype, timings):
                     num_video_frames=num_frames,
                 )
 
-        # ── SAVE VIDEO ARTIFACT ───────────────────────────────────────────────
-        # Normalise raw_output to uint8 frames and write to disk as mp4.
-        vid = raw_output.float().clamp(-1, 1)           # (1, C, T, H, W) or (1, T, C, H, W)
-        if vid.ndim == 5 and vid.shape[1] == 3:         # (1, C, T, H, W) → (T, H, W, C)
-            vid = vid[0].permute(1, 2, 3, 0)
-        elif vid.ndim == 5:                             # (1, T, C, H, W) → (T, H, W, C)
-            vid = vid[0].permute(0, 2, 3, 1)
-        else:                                           # (T, C, H, W) → (T, H, W, C)
-            vid = vid.permute(0, 2, 3, 1)
-        frames = ((vid * 0.5 + 0.5) * 255).to(torch.uint8).cpu().numpy()
-        imageio.mimwrite(args.output, frames, fps=pipeline.gen_cfg["fps"])
-        print(f"Video saved to {args.output} ({frames.shape[0]} frames)")
+        # ── POSTPROCESSING PHASE ──────────────────────────────────────────────
+        with SyncTimer(timings, "t_post"):
+            # Decode latents through the VAE when the diffusion decoder is
+            # disabled (raw_output lives in latent space); if the pipeline
+            # already returns pixel tensors this is a no-op identity path.
+            vae = getattr(pipeline, "tokenizer", None) or getattr(pipeline, "vae", None)
+            if vae is not None and raw_output.shape[-3] not in (1, 3):
+                # Latent tensor: decode to pixel space via the VAE decoder.
+                raw_output = vae.decode(raw_output)
+
+            # Normalise: raw_output may be in [-1, 1] (model convention) or
+            # [0, 1].  Detect by range and map uniformly to [0, 1] then uint8.
+            vid = raw_output.float()
+            if vid.min() < -0.1:              # [-1, 1] convention
+                vid = vid * 0.5 + 0.5
+            vid = vid.clamp(0.0, 1.0)
+
+            # Reshape to (T, H, W, C) regardless of input layout.
+            if vid.ndim == 5 and vid.shape[1] == 3:    # (1, C, T, H, W)
+                vid = vid[0].permute(1, 2, 3, 0)
+            elif vid.ndim == 5:                         # (1, T, C, H, W)
+                vid = vid[0].permute(0, 2, 3, 1)
+            else:                                       # (T, C, H, W)
+                vid = vid.permute(0, 2, 3, 1)
+
+            # Convert to uint8 numpy array of shape (24, H, W, 3).
+            import numpy as np
+            frames: np.ndarray = (vid * 255).to(torch.uint8).cpu().numpy()
+
+            # Write video and guarantee the file handle is flushed/closed.
+            with imageio.get_writer(args.output, fps=pipeline.gen_cfg["fps"]) as writer:
+                for frame in frames:
+                    writer.append_data(frame)
+
+            print(f"Video saved → {args.output}  ({frames.shape[0]} frames, "
+                  f"shape {frames.shape[1]}×{frames.shape[2]})")
+
+    # ── TIMING SUMMARY ────────────────────────────────────────────────────────
+    t_load    = timings.get("t_load",    0.0)
+    t_pre     = timings.get("t_pre",     0.0)
+    t_denoise = timings.get("t_denoise", 0.0)
+    t_post    = timings.get("t_post",    0.0)
+    t_total   = t_load + t_pre + t_denoise + t_post
+
+    summary = {
+        "precision": args.precision,
+        "t_load":    round(t_load,    2),
+        "t_pre":     round(t_pre,     2),
+        "t_denoise": round(t_denoise, 2),
+        "t_post":    round(t_post,    2),
+        "t_total":   round(t_total,   2),
+    }
+    print(json.dumps(summary))
+
+    timing_path = f"timing_{args.precision}.json"
+    with open(timing_path, "w") as fh:
+        json.dump(summary, fh, indent=2)
+    print(f"Timings written → {timing_path}")
+
+    # ── ARTIFACT VERIFICATION ─────────────────────────────────────────────────
+    assert os.path.isfile(args.output),  f"Artifact missing: {args.output}"
+    assert os.path.isfile(timing_path),  f"Artifact missing: {timing_path}"
 
 
 def _save_timings(timings, path="timings.json"):
