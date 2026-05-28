@@ -1,4 +1,3 @@
-import numpy as np
 from PIL import Image, ImageDraw
 
 
@@ -15,15 +14,15 @@ def generate_synthetic_ball_image(width=640, height=480) -> Image.Image:
     cx = width // 2
     cy = table_top  # ball sits right on the table edge (center at table_top)
 
-    # Shadow ellipse beneath the ball on the table surface
-    shadow_rx, shadow_ry = 46, 14
-    shadow_cx, shadow_cy = cx, table_top + 10
+    # Subtle gray shadow ellipse beneath the ball on the table surface
+    shadow_rx, shadow_ry = 52, 12
+    shadow_cx, shadow_cy = cx, table_top + radius + 4
     draw.ellipse(
         [
             (shadow_cx - shadow_rx, shadow_cy - shadow_ry),
             (shadow_cx + shadow_rx, shadow_cy + shadow_ry),
         ],
-        fill=(100, 68, 30),
+        fill=(90, 90, 90),
     )
 
     # White ball
