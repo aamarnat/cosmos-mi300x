@@ -50,8 +50,49 @@ timings = {}
 
 
 def main(args, dtype, timings):
-    """Placeholder — model loading, inference, and video gen added later."""
-    pass
+    """Run FP16/BF16 Cosmos inference: load model, preprocess, infer, save."""
+
+    from cosmos1.models.autoregressive.inference.world_generation_pipeline import (
+        ARBaseGenerationPipeline,
+    )
+
+    # ── MODEL LOADING ─────────────────────────────────────────────────────────
+    with SyncTimer(timings, "t_load"):
+        checkpoint_dir = os.path.abspath(args.checkpoint_dir)
+
+        # Cosmos-1.0-Autoregressive-13B contains "13B" in its path; the
+        # pipeline's detect_model_size_from_ckpt_path maps that to "13b" which
+        # resolves to the 12b base architecture with cross-attention heads for
+        # the full 14 B parameter count.
+        checkpoint_name = "Cosmos-1.0-Autoregressive-13B"
+
+        # Override torch default dtype *before* weight allocation so that
+        # the pipeline allocates tensors in the requested precision
+        # (the config hard-codes "bfloat16"; we shadow it here).
+        torch.set_default_dtype(dtype)
+
+        pipeline = ARBaseGenerationPipeline(
+            inference_type="base",
+            checkpoint_dir=checkpoint_dir,
+            checkpoint_name=checkpoint_name,
+            disable_diffusion_decoder=True,   # skip decoder for timing focus
+            offload_guardrail_models=True,
+            offload_diffusion_decoder=True,
+            offload_network=False,
+            offload_tokenizer=False,
+        )
+
+        # Restore default dtype after construction
+        torch.set_default_dtype(torch.float32)
+
+        # Cast the AR model to the requested dtype and lock to cuda:0
+        pipeline.model.model.to(device="cuda:0", dtype=dtype)
+        pipeline.model.model.eval()
+
+    # Enter no_grad for all subsequent phases
+    torch.no_grad().__enter__()
+
+    # === PREPROCESSING PHASE ===
 
 
 if __name__ == "__main__":
