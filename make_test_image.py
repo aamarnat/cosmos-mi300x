@@ -94,6 +94,94 @@ def draw_horizon_line(draw: ImageDraw.ImageDraw) -> None:
         draw.line([(0, y), (WIDTH - 1, y)], fill=shadow)
 
 
+def _draw_shadow_ellipse(img: Image.Image, cx: int, cy: int,
+                         rx: int, ry: int, alpha: int) -> None:
+    """Alpha-composite a dark elliptical shadow onto *img* (RGB)."""
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    ld = ImageDraw.Draw(layer)
+    ld.ellipse(
+        [(cx - rx, cy - ry), (cx + rx, cy + ry)],
+        fill=(0, 0, 0, alpha),
+    )
+    # Paste shadow onto a copy of img treated as RGBA then convert back
+    base = img.convert("RGBA")
+    base.alpha_composite(layer)
+    img.paste(base.convert("RGB"))
+
+
+def draw_ball(draw: ImageDraw.ImageDraw, img: Image.Image,
+              cx: int = 580, cy: int = 340, radius: int = 80) -> None:
+    """Render a realistic red 3D sphere at (cx, cy) with radius *radius*.
+
+    Steps
+    -----
+    1. Broad drop-shadow ellipse on the table below the ball.
+    2. Contact-shadow ellipse right at the ball's base.
+    3. Radial-gradient sphere pixels (red, highlight shifted upper-left).
+    4. Specular highlight ellipse near the upper-left quadrant.
+    """
+    # ------------------------------------------------------------------
+    # 1. Broad drop shadow
+    # ------------------------------------------------------------------
+    shadow_cx = cx + 10                    # cast slightly to the right
+    shadow_cy = cy + radius + 12           # just below ball
+    _draw_shadow_ellipse(img, shadow_cx, shadow_cy,
+                         rx=int(radius * 1.15), ry=int(radius * 0.28),
+                         alpha=80)
+
+    # ------------------------------------------------------------------
+    # 2. Contact shadow (smaller, darker, right at base)
+    # ------------------------------------------------------------------
+    _draw_shadow_ellipse(img, cx, cy + radius + 2,
+                         rx=int(radius * 0.65), ry=int(radius * 0.14),
+                         alpha=130)
+
+    # ------------------------------------------------------------------
+    # 3. Radial-gradient sphere
+    # ------------------------------------------------------------------
+    # Highlight offset: 30 % of radius toward upper-left
+    hx = cx - int(radius * 0.30)
+    hy = cy - int(radius * 0.30)
+
+    BASE   = (0xCC, 0x00, 0x00)  # #CC0000
+    LIGHT  = (0xFF, 0x33, 0x33)  # #FF3333
+    DARK   = (0x66, 0x00, 0x00)  # #660000
+
+    px = img.load()
+    r2 = radius * radius
+    for py_y in range(cy - radius, cy + radius + 1):
+        for px_x in range(cx - radius, cx + radius + 1):
+            dx, dy = px_x - cx, py_y - cy
+            if dx * dx + dy * dy > r2:
+                continue
+            # Normalised distance from highlight centre → edge (0 … 1)
+            hdx, hdy = px_x - hx, py_y - hy
+            h_dist = (hdx * hdx + hdy * hdy) ** 0.5
+            h_max  = radius * 1.80          # falloff scale
+            t = min(h_dist / h_max, 1.0)   # 0 = highlight, 1 = far edge
+
+            if t < 0.5:
+                # Inner zone: LIGHT → BASE
+                colour = _lerp_colour(LIGHT, BASE, t / 0.5)
+            else:
+                # Outer zone: BASE → DARK
+                colour = _lerp_colour(BASE, DARK, (t - 0.5) / 0.5)
+
+            px[px_x, py_y] = colour
+
+    # ------------------------------------------------------------------
+    # 4. Specular highlight
+    # ------------------------------------------------------------------
+    # Refresh draw handle (pixel writes bypassed ImageDraw's cache)
+    draw = ImageDraw.Draw(img)
+    sr = max(int(radius * 0.18), 6)        # highlight semi-radius
+    hox, hoy = cx - int(radius * 0.38), cy - int(radius * 0.38)
+    draw.ellipse(
+        [(hox - sr, hoy - int(sr * 0.7)), (hox + sr, hoy + int(sr * 0.7))],
+        fill=(255, 255, 255),
+    )
+
+
 def build_scene() -> Image.Image:
     """Compose wall + table layers and return the resulting Image."""
     img = Image.new("RGB", (WIDTH, HEIGHT))
@@ -114,9 +202,10 @@ def main() -> None:
     img = build_scene()
 
     # ------------------------------------------------------------------
-    # Placeholder: ball drawing will be added in the next subtask
-    # draw_balls(img)
+    # Ball: realistic red sphere on the table
     # ------------------------------------------------------------------
+    draw = ImageDraw.Draw(img)
+    draw_ball(draw, img, cx=580, cy=340, radius=80)
 
     out_path = "test_input.png"
     img.save(out_path)
