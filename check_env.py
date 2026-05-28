@@ -57,4 +57,52 @@ try:
 except Exception as e:
     print(f"[FAIL] ROCm version check failed: {e}")
     results.append(("rocm_version", False))
-# Checks 3-7 will be added
+
+# Check 3 — PyTorch version
+try:
+    pt_ver = torch.__version__
+    cuda_avail = torch.cuda.is_available()
+    print(f"[{'PASS' if cuda_avail else 'FAIL'}] PyTorch version: {pt_ver} | cuda.is_available(): {cuda_avail}")
+    results.append(("pytorch_version", cuda_avail))
+except Exception as e:
+    print(f"[FAIL] PyTorch version check failed: {e}")
+    results.append(("pytorch_version", False))
+
+# Check 4 — HIP/CUDA runtime version
+try:
+    hip_ver  = getattr(torch.version, "hip",  None)
+    cuda_ver = getattr(torch.version, "cuda", None)
+    runtime_ver = hip_ver or cuda_ver
+    label = "HIP" if hip_ver else "CUDA"
+    if runtime_ver:
+        print(f"[PASS] {label} runtime version: {runtime_ver}")
+        results.append(("hip_cuda_runtime", True))
+    else:
+        raise RuntimeError("both torch.version.hip and torch.version.cuda are None")
+except Exception as e:
+    print(f"[FAIL] HIP/CUDA runtime version check failed: {e}")
+    results.append(("hip_cuda_runtime", False))
+
+# Check 5 — Kernel & driver version
+try:
+    kernel_ver = os.uname().release
+    driver_ver = None
+    sysfs_path = "/sys/module/amdgpu/version"
+    if os.path.exists(sysfs_path):
+        with open(sysfs_path) as f:
+            driver_ver = f.read().strip()
+    else:
+        modinfo_out = run_cmd("modinfo amdgpu")
+        if modinfo_out:
+            for line in modinfo_out.splitlines():
+                if line.startswith("version:"):
+                    driver_ver = line.split(":", 1)[1].strip()
+                    break
+    print(f"[{'PASS' if driver_ver else 'FAIL'}] Kernel: {kernel_ver} | AMD driver: {driver_ver or 'NOT FOUND'}")
+    results.append(("kernel_driver", bool(driver_ver)))
+    if not driver_ver:
+        raise RuntimeError("AMD driver version could not be determined")
+except RuntimeError as e:
+    if not any(k == "kernel_driver" for k, _ in results):
+        print(f"[FAIL] Kernel & driver check failed: {e}")
+        results.append(("kernel_driver", False))
