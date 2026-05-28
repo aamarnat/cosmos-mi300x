@@ -123,14 +123,14 @@ def main():
     draw_ball(draw, img, cx=580, cy=340, radius=80)
     t_draw_ball_end = time.perf_counter()
 
-    elapsed = t_draw_ball_end - t_draw_ball_start
-    print(f"draw_ball elapsed: {elapsed:.4f}s")
+    elapsed_draw_ball = t_draw_ball_end - t_draw_ball_start
+    print(f"draw_ball: {elapsed_draw_ball:.4f}s")
 
     img_path = os.path.join(args.output_dir, "test_input.png")
     img.save(img_path)
     print(f"Saved {img_path}  ({img.size[0]}×{img.size[1]} px)")
 
-    timings = {"draw_ball_seconds": round(elapsed, 6), "precision": args.precision}
+    timings = {"draw_ball_seconds": round(elapsed_draw_ball, 6), "precision": args.precision}
     timings_path = os.path.join(args.output_dir, "timings.json")
     with open(timings_path, "w") as f:
         json.dump(timings, f, indent=2)
