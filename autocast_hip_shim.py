@@ -1,8 +1,9 @@
 """ROCm autocast shim — patches ``torch.cuda.amp.autocast`` for HIP builds."""
 
-import torch
-import warnings
 import functools
+import warnings
+
+import torch
 from _shared_logging import _log_patch  # NOT from hip_compat — avoid circular import
 
 
