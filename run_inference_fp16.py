@@ -91,8 +91,32 @@ def main(args, dtype, timings):
 
     # All subsequent phases run without gradient tracking.
     with torch.no_grad():
-        # === PREPROCESSING PHASE ===
-        pass
+        # ── PREPROCESSING PHASE ───────────────────────────────────────────────
+        with SyncTimer(timings, "t_pre"):
+            # Determine expected spatial resolution from model config if present,
+            # else fall back to the Cosmos 2.5 Predict default of 1024×576 (W×H).
+            cfg = getattr(pipeline, "config", None)
+            img_w = getattr(cfg, "image_width",  1024)
+            img_h = getattr(cfg, "image_height",  576)
+
+            # Load and resize/centre-crop the conditioning image.
+            pil_img = Image.open(args.input).convert("RGB")
+            scale = max(img_w / pil_img.width, img_h / pil_img.height)
+            new_w = round(pil_img.width  * scale)
+            new_h = round(pil_img.height * scale)
+            pil_img = pil_img.resize((new_w, new_h), Image.LANCZOS)
+            left = (new_w - img_w) // 2
+            top  = (new_h - img_h) // 2
+            pil_img = pil_img.crop((left, top, left + img_w, top + img_h))
+
+            # Convert to float tensor in [-1, 1], shape (1, 3, H, W).
+            import torchvision.transforms.functional as TF
+            pixel_tensor = TF.to_tensor(pil_img)          # [3, H, W] in [0, 1]
+            pixel_tensor = pixel_tensor * 2.0 - 1.0       # rescale to [-1, 1]
+            pixel_tensor = pixel_tensor.unsqueeze(0).to(device="cuda:0", dtype=dtype)
+
+            # Generation conditioning config: 24 frames @ 5 fps → 4.8 s clip.
+            gen_cfg = {"num_frames": 24, "fps": 5, "dt": 0.2}
 
 
 def _save_timings(timings, path="timings.json"):
