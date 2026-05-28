@@ -32,7 +32,6 @@ Exits non-zero on any error.
 """
 
 import sys
-import re
 
 __version__ = "1.0.0"
 __all__ = ["ROCM_COMPAT_DB", "lookup"]
