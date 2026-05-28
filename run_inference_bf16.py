@@ -240,7 +240,6 @@ def load_model(device: str, dtype: torch.dtype, checkpoint_dir: str) -> object:
 
 def preprocess_input(
     input_data: str,
-    dtype: torch.dtype,
     timings: dict,
     *,
     img_w: int = 1024,
@@ -259,8 +258,6 @@ def preprocess_input(
 
     Args:
         input_data: Path to the conditioning image (any PIL-readable format).
-        dtype:      Expected to be ``torch.bfloat16``; the cast inside this
-                    function is always ``torch.bfloat16`` regardless.
         timings:    Mutable dict that will receive the ``"t_pre"`` entry.
         img_w:      Target frame width in pixels (default 1024).
         img_h:      Target frame height in pixels (default 576).
@@ -270,8 +267,6 @@ def preprocess_input(
         A ``(1, 3, img_h, img_w)`` tensor on *device* with dtype
         ``torch.bfloat16`` and values in ``[-1, 1]``.
     """
-    import numpy as np  # noqa: F401 – kept here for symmetry with fp16 script
-
     with TimingSection(timings, "t_pre"):
         # ── Load ──────────────────────────────────────────────────────────────
         pil_img = Image.open(input_data).convert("RGB")
@@ -306,7 +301,6 @@ def run_denoising_loop(
     model,
     latents: torch.Tensor,
     num_steps: int,
-    dtype: torch.dtype,
     timings: dict,
 ) -> torch.Tensor:
     """Run the diffusion denoising loop under ``torch.bfloat16`` autocast.
@@ -322,8 +316,6 @@ def run_denoising_loop(
                     timestep argument).
         latents:    Input latent tensor, expected dtype ``torch.bfloat16``.
         num_steps:  Number of denoising iterations.
-        dtype:      Expected to be ``torch.bfloat16``; the autocast context
-                    inside this function always uses ``torch.bfloat16``.
         timings:    Mutable dict that will receive the ``"t_denoise"`` entry.
 
     Returns:
