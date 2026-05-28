@@ -73,17 +73,13 @@ def load_and_compare_timings(
 
 
 def collect_rocm_patches() -> list[dict]:
-    """Return a list of ROCm/HIP compatibility patches.
+    """Return ROCm/HIP compatibility patches from *cosmos_hip_compat*.
 
-    Attempts to load patch metadata from ``cosmos_hip_compat.PATCHES`` via
-    ``importlib.import_module``.  When the module is unavailable or does not
-    expose ``PATCHES``, a hardcoded fallback list is returned so the report
-    always documents every known patch.
-
-    Returns:
-        list[dict] – each dict has keys ``'patch_name'`` and ``'description'``.
+    Falls back to a hardcoded list tagged ``"source": "hardcoded_fallback"``
+    with a ``warnings.warn`` when the module is unavailable.
     """
     import importlib
+    import warnings
 
     try:
         mod = importlib.import_module("cosmos_hip_compat")
@@ -91,14 +87,23 @@ def collect_rocm_patches() -> list[dict]:
     except (ImportError, AttributeError):
         pass
 
+    warnings.warn(
+        "cosmos_hip_compat module not found or missing PATCHES attribute; "
+        "returning hardcoded fallback patch list that may be stale.",
+        stacklevel=2,
+    )
     # Fallback: cosmos_hip_compat not available; using known patch list for report completeness.
     return [
         {"patch_name": "sdpa_attention_replace",
-         "description": "Replaces SDPA attention with HIP-compatible implementation"},
+         "description": "Replaces SDPA attention with HIP-compatible implementation",
+         "source": "hardcoded_fallback"},
         {"patch_name": "cuda_kernel_bypass",
-         "description": "Bypasses custom CUDA kernels unsupported on ROCm"},
+         "description": "Bypasses custom CUDA kernels unsupported on ROCm",
+         "source": "hardcoded_fallback"},
         {"patch_name": "groupnorm_fallback",
-         "description": "Uses PyTorch native GroupNorm instead of custom kernel"},
+         "description": "Uses PyTorch native GroupNorm instead of custom kernel",
+         "source": "hardcoded_fallback"},
         {"patch_name": "flash_attn_hip",
-         "description": "Enables Flash Attention v2 HIP-compatible path"},
+         "description": "Enables Flash Attention v2 HIP-compatible path",
+         "source": "hardcoded_fallback"},
     ]
