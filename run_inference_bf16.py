@@ -232,3 +232,181 @@ def load_model(device: str, dtype: torch.dtype, checkpoint_dir: str) -> object:
         pipeline.model.model.eval()
 
     return pipeline
+
+
+# ---------------------------------------------------------------------------
+# preprocess_input – load, resize, and cast conditioning image to BF16
+# ---------------------------------------------------------------------------
+
+def preprocess_input(
+    input_data: str,
+    dtype: torch.dtype,
+    timings: dict,
+    *,
+    img_w: int = 1024,
+    img_h: int = 576,
+    device: str = "cuda:0",
+) -> torch.Tensor:
+    """Load and prepare a conditioning image as a BF16 pixel tensor.
+
+    The image at *input_data* is opened, rescaled so its shorter side is at
+    least as large as the target resolution, centre-cropped to
+    ``img_w × img_h``, and then converted to a ``(1, 3, H, W)`` float tensor
+    in ``[-1, 1]`` cast **explicitly** to ``torch.bfloat16``.
+
+    All work is wrapped in a :class:`TimingSection` that records the elapsed
+    wall-clock time under the key ``"t_pre"`` in *timings*.
+
+    Args:
+        input_data: Path to the conditioning image (any PIL-readable format).
+        dtype:      Expected to be ``torch.bfloat16``; the cast inside this
+                    function is always ``torch.bfloat16`` regardless.
+        timings:    Mutable dict that will receive the ``"t_pre"`` entry.
+        img_w:      Target frame width in pixels (default 1024).
+        img_h:      Target frame height in pixels (default 576).
+        device:     Device string for the output tensor (default ``"cuda:0"``).
+
+    Returns:
+        A ``(1, 3, img_h, img_w)`` tensor on *device* with dtype
+        ``torch.bfloat16`` and values in ``[-1, 1]``.
+    """
+    import numpy as np  # noqa: F401 – kept here for symmetry with fp16 script
+
+    with TimingSection(timings, "t_pre"):
+        # ── Load ──────────────────────────────────────────────────────────────
+        pil_img = Image.open(input_data).convert("RGB")
+
+        # ── Resize: scale so the shortest axis meets the target, no distortion
+        scale = max(img_w / pil_img.width, img_h / pil_img.height)
+        new_w = round(pil_img.width  * scale)
+        new_h = round(pil_img.height * scale)
+        pil_img = pil_img.resize((new_w, new_h), Image.LANCZOS)
+
+        # ── Centre-crop to exact target dimensions ────────────────────────────
+        left = (new_w - img_w) // 2
+        top  = (new_h - img_h) // 2
+        pil_img = pil_img.crop((left, top, left + img_w, top + img_h))
+
+        # ── Convert: [0, 1] float → [-1, 1], unsqueeze batch dim ─────────────
+        pixel_tensor = TF.to_tensor(pil_img)           # (3, H, W)  in [0, 1]
+        pixel_tensor = pixel_tensor * 2.0 - 1.0        # rescale to [-1, 1]
+        pixel_tensor = pixel_tensor.unsqueeze(0)       # (1, 3, H, W)
+
+        # ── Explicit BF16 cast – never inherited from process default ─────────
+        pixel_tensor = pixel_tensor.to(device=device, dtype=torch.bfloat16)
+
+    return pixel_tensor
+
+
+# ---------------------------------------------------------------------------
+# run_denoising_loop – diffusion denoising under explicit BF16 autocast
+# ---------------------------------------------------------------------------
+
+def run_denoising_loop(
+    model,
+    latents: torch.Tensor,
+    num_steps: int,
+    dtype: torch.dtype,
+    timings: dict,
+) -> torch.Tensor:
+    """Run the diffusion denoising loop under ``torch.bfloat16`` autocast.
+
+    Each denoising step calls ``model.denoise_step`` (if available) or falls
+    back to ``model.forward`` with a linearly-spaced noise schedule.  The
+    entire loop executes inside :func:`safe_autocast` so that all matrix
+    multiplications use BF16 MFMA kernels on MI300X.  Total wall-clock cost
+    (GPU-synchronised) is stored in *timings* under ``"t_denoise"``.
+
+    Args:
+        model:      The AR / diffusion model (must accept a tensor and a
+                    timestep argument).
+        latents:    Input latent tensor, expected dtype ``torch.bfloat16``.
+        num_steps:  Number of denoising iterations.
+        dtype:      Expected to be ``torch.bfloat16``; the autocast context
+                    inside this function always uses ``torch.bfloat16``.
+        timings:    Mutable dict that will receive the ``"t_denoise"`` entry.
+
+    Returns:
+        The denoised latent tensor in ``torch.bfloat16``.
+    """
+    with TimingSection(timings, "t_denoise"):
+        # Timestep schedule: linearly spaced from T→0 (convention: step 0 is
+        # fully noisy, step num_steps-1 is fully denoised).
+        timesteps = torch.linspace(
+            num_steps - 1, 0, num_steps,
+            dtype=torch.bfloat16,       # explicit BF16 – not inherited
+            device=latents.device,
+        )
+
+        denoised = latents.to(dtype=torch.bfloat16)  # defensive explicit cast
+
+        # Each step runs inside the BF16 autocast so that attention and linear
+        # layers select MFMA kernels on MI300X automatically.
+        denoise_fn = getattr(model, "denoise_step", None)
+
+        with safe_autocast(device_type="cuda"):
+            for step_idx, t in enumerate(timesteps):
+                if denoise_fn is not None:
+                    # Primary path: pipeline exposes a dedicated denoise_step.
+                    denoised = denoise_fn(denoised, t)
+                else:
+                    # Fallback: use the model's forward pass directly.
+                    # Pass t as a 1-element batch to match typical UNet APIs.
+                    t_batch = t.unsqueeze(0).expand(denoised.shape[0])
+                    denoised = model(denoised, timestep=t_batch)
+
+        # Guarantee the output is torch.bfloat16 regardless of model internals.
+        denoised = denoised.to(dtype=torch.bfloat16)
+
+    return denoised
+
+
+# ---------------------------------------------------------------------------
+# postprocess_video – convert model output tensors to uint8 numpy frames
+# ---------------------------------------------------------------------------
+
+def postprocess_video(
+    output_tensors: torch.Tensor,
+    timings: dict,
+) -> "numpy.ndarray":
+    """Convert raw model output tensors to a uint8 numpy video array.
+
+    Handles the common Cosmos output layouts (``(1, C, T, H, W)`` or
+    ``(1, T, C, H, W)`` or ``(T, C, H, W)``) and normalises values that may
+    be in either ``[-1, 1]`` or ``[0, 1]`` convention.  The result is a
+    ``(T, H, W, 3)`` uint8 numpy array suitable for writing with *imageio*.
+
+    All work is wrapped in a :class:`TimingSection` that records elapsed
+    wall-clock time under the key ``"t_post"`` in *timings*.
+
+    Args:
+        output_tensors: Raw model output tensor (any float dtype; BF16 is
+                        cast to float32 for numpy compatibility).
+        timings:        Mutable dict that will receive the ``"t_post"`` entry.
+
+    Returns:
+        A ``(T, H, W, 3)`` ``numpy.ndarray`` with dtype ``uint8``.
+    """
+    import numpy as np
+
+    with TimingSection(timings, "t_post"):
+        # ── Cast to float32: numpy does not support torch.bfloat16 natively ──
+        vid = output_tensors.float()
+
+        # ── Normalise to [0, 1] – detect convention by value range ───────────
+        if vid.min() < -0.1:          # [-1, 1] convention (model default)
+            vid = vid * 0.5 + 0.5
+        vid = vid.clamp(0.0, 1.0)
+
+        # ── Reshape to (T, H, W, C) regardless of input layout ───────────────
+        if vid.ndim == 5 and vid.shape[1] == 3:    # (1, C, T, H, W)
+            vid = vid[0].permute(1, 2, 3, 0)
+        elif vid.ndim == 5:                         # (1, T, C, H, W)
+            vid = vid[0].permute(0, 2, 3, 1)
+        else:                                       # (T, C, H, W)
+            vid = vid.permute(0, 2, 3, 1)
+
+        # ── Convert to uint8 numpy array of shape (T, H, W, 3) ───────────────
+        frames: np.ndarray = (vid * 255).to(torch.uint8).cpu().numpy()
+
+    return frames
