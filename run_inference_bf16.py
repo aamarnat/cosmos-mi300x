@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+# MI300X natively supports BF16 matrix ops via MFMA instructions; this mode may be faster than FP16 for transformer attention layers
+"""BF16 inference scaffold for Cosmos on AMD MI300X — timing utilities and model loader."""
+import cosmos_hip_compat
+cosmos_hip_compat.apply_all_patches()
+
+import os
+import sys
+import json
+import time
+import argparse
+import contextlib
+import pathlib
+import torch
+import torchvision.transforms.functional as TF
+import imageio
+from PIL import Image
+
+
+# ---------------------------------------------------------------------------
+# TimingSection – GPU-synchronised wall-clock context manager
+# ---------------------------------------------------------------------------
+
+class TimingSection:
+    """Context manager that records GPU-synchronised wall-clock elapsed time.
+
+    Usage::
+
+        timings = {}
+        with TimingSection(timings, "t_load"):
+            ...  # work to time
+
+        elapsed = timings["t_load"]   # seconds as float
+
+    Both entry and exit call ``torch.cuda.synchronize()`` so that any
+    asynchronously dispatched GPU kernels are fully drained before the
+    perf_counter snapshot is taken.  If CUDA is unavailable the synchronise
+    calls are silently skipped and only wall-clock time is measured.
+    """
+
+    def __init__(self, timings_dict: dict, key_name: str) -> None:
+        self._timings = timings_dict
+        self._key = key_name
+        self._start: float | None = None
+
+    def __enter__(self) -> "TimingSection":
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        self._start = time.perf_counter()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        end = time.perf_counter()
+        self._timings[self._key] = end - self._start
+        return False   # do not suppress exceptions
+
+
+# ---------------------------------------------------------------------------
+# safe_autocast – explicit BF16 autocast context manager
+# ---------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def safe_autocast(device_type: str = "cuda"):
+    """Wrap a block in ``torch.autocast`` with ``dtype=torch.bfloat16``.
+
+    Unlike the default autocast (which picks the dtype from the current
+    default), this helper always requests ``torch.bfloat16`` explicitly so
+    that BF16 MFMA kernels are selected on MI300X regardless of the process-
+    level default dtype.
+
+    Args:
+        device_type: The device string passed to ``torch.autocast``
+                     (``"cuda"`` for ROCm/HIP as well as NVIDIA).
+
+    Yields:
+        Nothing; the autocast context is active for the duration of the block.
+    """
+    with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+        yield
+
+
+# ---------------------------------------------------------------------------
+# parse_args
+# ---------------------------------------------------------------------------
+
+def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for the BF16 inference script.
+
+    Flags
+    -----
+    --precision   fp16|bf16 (default: bf16)
+    --verify      enable comparison / verification mode (store_true)
+    --prompt      text prompt forwarded to the model
+    --num_steps   number of denoising steps
+    --input       path to conditioning image
+    --output      path for the output video file
+    --output_dir  directory that will receive all artefacts
+    --checkpoint-dir  root directory containing Cosmos checkpoint folders
+    """
+    parser = argparse.ArgumentParser(
+        description="Run BF16 Cosmos inference on AMD MI300X",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+
+    # ── dtype control ────────────────────────────────────────────────────────
+    parser.add_argument(
+        "--precision",
+        choices=["fp16", "bf16"],
+        default="bf16",
+        help="Compute dtype for model weights and activations.",
+    )
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Enable comparison / verification mode against a reference run.",
+    )
+
+    # ── generation control (carried over from run_inference_fp16.py) ─────────
+    parser.add_argument(
+        "--prompt",
+        type=str,
+        default="",
+        help="Text prompt to condition the generation on.",
+    )
+    parser.add_argument(
+        "--num_steps",
+        type=int,
+        default=35,
+        help="Number of diffusion / autoregressive denoising steps.",
+    )
+
+    # ── I/O paths ────────────────────────────────────────────────────────────
+    parser.add_argument(
+        "--input",
+        type=str,
+        default="test_input.png",
+        help="Path to the conditioning image.",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        default="output_bf16.mp4",
+        help="Path for the generated output video.",
+    )
+    parser.add_argument(
+        "--output_dir",
+        type=pathlib.Path,
+        default=pathlib.Path("."),
+        help="Directory that will receive all output artefacts.",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        dest="checkpoint_dir",
+        type=str,
+        default=os.environ.get("COSMOS_CHECKPOINT_DIR", "./checkpoints"),
+        help="Root directory containing Cosmos checkpoint sub-folders.",
+    )
+
+    return parser.parse_args()
+
+
+# ---------------------------------------------------------------------------
+# DTYPE helper
+# ---------------------------------------------------------------------------
+
+# Explicit map kept consistent with fp16 script; BF16 is the primary dtype here.
+DTYPE_MAP: dict[str, torch.dtype] = {
+    "fp16": torch.float16,
+    "bf16": torch.bfloat16,
+}
+
+
+# ---------------------------------------------------------------------------
+# load_model
+# ---------------------------------------------------------------------------
+
+def load_model(device: str, dtype: torch.dtype, checkpoint_dir: str) -> object:
+    """Load the Cosmos AR pipeline in BF16 and return the pipeline object.
+
+    All weight tensors are explicitly cast to ``torch.bfloat16`` — they are
+    *not* inherited from the process-level default dtype.  A ``TimingSection``
+    records the wall-clock cost of the entire load under the key ``"t_load"``
+    in the module-level ``timings`` dict.
+
+    Args:
+        device:         Target device string, e.g. ``"cuda:0"``.
+        dtype:          Must be ``torch.bfloat16``; accepted as a parameter so
+                        the function signature is dtype-agnostic by convention
+                        while the body enforces BF16 explicitly.
+        checkpoint_dir: Absolute or relative path to the directory that
+                        contains the ``Cosmos-1.0-Autoregressive-13B`` folder.
+
+    Returns:
+        The fully initialised ``ARBaseGenerationPipeline`` instance with the
+        AR model locked to *device* and cast to ``torch.bfloat16``.
+    """
+    from cosmos1.models.autoregressive.inference.world_generation_pipeline import (
+        ARBaseGenerationPipeline,
+    )
+
+    with TimingSection(timings, "t_load"):
+        checkpoint_dir = os.path.abspath(checkpoint_dir)
+        checkpoint_name = "Cosmos-1.0-Autoregressive-13B"
+
+        # Temporarily set the default dtype to torch.bfloat16 (explicit, not
+        # inherited) so that any buffers the pipeline allocates during __init__
+        # land in BF16.  We restore float32 immediately after construction.
+        torch.set_default_dtype(torch.bfloat16)
+        try:
+            pipeline = ARBaseGenerationPipeline(
+                inference_type="base",
+                checkpoint_dir=checkpoint_dir,
+                checkpoint_name=checkpoint_name,
+                disable_diffusion_decoder=True,
+                offload_guardrail_models=True,
+                offload_diffusion_decoder=True,
+                offload_network=False,
+                offload_tokenizer=False,
+            )
+        finally:
+            # Always restore — even if construction raises.
+            torch.set_default_dtype(torch.float32)
+
+        # Explicit cast: every parameter tensor becomes torch.bfloat16
+        # regardless of what the checkpoint stored or the config declared.
+        pipeline.model.model.to(device=device, dtype=torch.bfloat16)
+        pipeline.model.model.eval()
+
+    return pipeline
+
+
+# ---------------------------------------------------------------------------
+# Module-level timing accumulator (populated by TimingSection instances)
+# ---------------------------------------------------------------------------
+
+timings: dict[str, float] = {}
