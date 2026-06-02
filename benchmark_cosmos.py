@@ -1,104 +1,99 @@
-# =============================================================================
-# benchmark_cosmos.py
-# Inference and benchmarking script for nvidia/Cosmos-Predict2.5-14B on AMD MI300X
-# =============================================================================
+#!/usr/bin/env python3
+"""Cosmos 2.5 Predict 14B — AMD MI300X Benchmark Script.
 
-# -----------------------------------------------------------------------------
-# SECTION 1: Monkeypatching — MUST happen before any diffusers/pipeline import
-# -----------------------------------------------------------------------------
+This script benchmarks the Cosmos 2.5 Predict 14B model using both BF16 and FP16
+precision on AMD MI300X GPUs. It collects system info, runs inference, records
+per-step timings, saves output videos/frames, and generates a full markdown report.
+"""
+
+# =============================================================================
+# 1. Monkeypatching — MUST be before any pipeline import
+# =============================================================================
 import sys
 import types
 
-# Build a fake cosmos_guardrail module so diffusers' import doesn't crash when
-# the proprietary guardrail package is absent.
 _fake_guardrail_module = types.ModuleType("cosmos_guardrail")
+_fake_guardrail_module.__package__ = "cosmos_guardrail"
 
 
 class _NoOpSafetyChecker:
-    """Drop-in replacement for CosmosSafetyChecker that does nothing."""
+    """No-op replacement for CosmosSafetyChecker to skip guardrail checks."""
 
     def __init__(self, *args, **kwargs):
-        # No-op: no state to initialise for a disabled safety checker
-        return
+        pass
 
     def forward(self, *args, **kwargs):
-        return args[0] if args else None
+        pass
 
     def check_text_safety(self, *args, **kwargs):
-        # Always report safe
-        return True
+        pass
 
     def check_video_safety(self, *args, **kwargs):
-        # Always report safe
-        return True
+        pass
 
 
 _fake_guardrail_module.CosmosSafetyChecker = _NoOpSafetyChecker
 sys.modules["cosmos_guardrail"] = _fake_guardrail_module
 
-# Now it is safe to import diffusers; patch the symbol it re-exports as well.
-import diffusers  # noqa: E402
+import torch
+import diffusers
+from diffusers import Cosmos2_5_PredictBasePipeline
 
+# Patch the guardrail reference inside diffusers after import
 diffusers.pipelines.cosmos.cosmos_guardrail.CosmosSafetyChecker = _NoOpSafetyChecker
 
-# Import the pipeline after patching
-from diffusers import Cosmos2_5_PredictBasePipeline  # noqa: E402
-
-# -----------------------------------------------------------------------------
-# Standard-library / third-party imports (order matters less from here on)
-# -----------------------------------------------------------------------------
-import datetime
-import json
 import os
-import subprocess
 import time
+import json
+import datetime
+import platform
+import subprocess
 
-import imageio
 import numpy as np
-import torch
 from PIL import Image
+import imageio.v3 as iio
 
-# -----------------------------------------------------------------------------
-# SECTION 2: Constants
-# -----------------------------------------------------------------------------
+# =============================================================================
+# 2. Constants
+# =============================================================================
 MODEL_ID = "nvidia/Cosmos-Predict2.5-14B"
 REVISION = "diffusers/base/post-trained"
-
 NUM_FRAMES = 25
 WIDTH = 1280
 HEIGHT = 704
-
 NUM_INFERENCE_STEPS = 35
 GUIDANCE_SCALE = 7.0
-
 FPS_SLOW = 5
 FPS_FAST = 16
-
 PROMPT = (
     "A red ball sits on a wooden table. The ball begins to slowly roll forward "
     "across the table surface, moving from left to right in a smooth continuous motion."
 )
 NEGATIVE_PROMPT = "blurry, low quality, distorted, artifacts, static, no motion"
 
-# -----------------------------------------------------------------------------
-# SECTION 3: System information collection
-# -----------------------------------------------------------------------------
 
-def collect_system_info() -> dict:
-    """Return a dict with Python, PyTorch, ROCm, GPU name, VRAM, and timestamp."""
-    python_version = sys.version.replace("\n", " ")
-    torch_version = torch.__version__
+# =============================================================================
+# 3. System info collection
+# =============================================================================
+def collect_system_info():
+    """Collect system information including Python, PyTorch, ROCm, GPU details."""
+    info = {}
 
-    # ROCm version: try the version file first, then rocminfo
+    # Python version
+    info["python_version"] = platform.python_version()
+
+    # PyTorch version
+    info["pytorch_version"] = torch.__version__
+
+    # ROCm version
     rocm_version = "unknown"
     rocm_version_file = "/opt/rocm/.info/version"
     if os.path.isfile(rocm_version_file):
         try:
-            with open(rocm_version_file, "r") as fh:
-                rocm_version = fh.read().strip()
+            with open(rocm_version_file, "r") as f:
+                rocm_version = f.read().strip()
         except OSError:
             pass
-
     if rocm_version == "unknown":
         try:
             result = subprocess.run(
@@ -108,107 +103,90 @@ def collect_system_info() -> dict:
                 timeout=15,
             )
             for line in result.stdout.splitlines():
-                if "ROCm" in line and "Version" in line:
+                if "ROCm" in line or "version" in line.lower():
                     rocm_version = line.strip()
                     break
-            # If we still haven't found it, grab the first non-empty line
-            if rocm_version == "unknown" and result.stdout.strip():
-                rocm_version = result.stdout.strip().splitlines()[0]
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-            rocm_version = "rocminfo not available"
+            pass
+    info["rocm_version"] = rocm_version
 
+    # GPU name
     if torch.cuda.is_available():
-        gpu_name = torch.cuda.get_device_name(0)
+        info["gpu_name"] = torch.cuda.get_device_name(0)
         props = torch.cuda.get_device_properties(0)
-        vram_gb = props.total_memory / 1e9
+        info["vram_gb"] = round(props.total_mem / (1024 ** 3), 2)
     else:
-        gpu_name = "No CUDA/HIP device found"
-        vram_gb = 0.0
+        info["gpu_name"] = "N/A"
+        info["vram_gb"] = 0.0
 
-    timestamp = datetime.datetime.now().isoformat(timespec="seconds")
+    # Date/time
+    info["date"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    return {
-        "python_version": python_version,
-        "torch_version": torch_version,
-        "rocm_version": rocm_version,
-        "gpu_name": gpu_name,
-        "vram_gb": round(vram_gb, 2),
-        "timestamp": timestamp,
-    }
+    return info
 
 
-# -----------------------------------------------------------------------------
-# SECTION 4: Benchmark runner
-# -----------------------------------------------------------------------------
+# =============================================================================
+# 4. run_benchmark function
+# =============================================================================
+def run_benchmark(dtype_name, dtype, input_image_path):
+    """Run a full benchmark pass with the given dtype.
 
-def run_benchmark(dtype_name: str, dtype: torch.dtype, input_image_path: str) -> dict:
-    """
-    Load the pipeline, run inference, save outputs, and return a results dict.
+    Args:
+        dtype_name: Human-readable name for the dtype (e.g. 'bf16', 'fp16').
+        dtype: The torch dtype to use (e.g. torch.bfloat16, torch.float16).
+        input_image_path: Path to the input image file.
 
-    Parameters
-    ----------
-    dtype_name       : short label, e.g. 'bf16' or 'fp16'
-    dtype            : torch dtype object
-    input_image_path : path to the conditioning image (PNG)
+    Returns:
+        Dictionary containing all benchmark results.
     """
     print(f"\n{'='*70}")
-    print(f"  Starting benchmark — dtype: {dtype_name}")
-    print(f"{'='*70}\n")
+    print(f"  Running benchmark: {dtype_name.upper()}")
+    print(f"{'='*70}")
 
-    # ------------------------------------------------------------------
     # Load input image
-    # ------------------------------------------------------------------
+    print(f"Loading input image from {input_image_path} ...")
     input_image = Image.open(input_image_path).convert("RGB")
-    print(f"[{dtype_name}] Input image loaded: {input_image.size[0]}x{input_image.size[1]}")
+    print(f"  Image size: {input_image.size}")
 
-    # ------------------------------------------------------------------
-    # Pipeline loading (timed)
-    # ------------------------------------------------------------------
-    print(f"[{dtype_name}] Loading pipeline from '{MODEL_ID}' (revision='{REVISION}') ...")
+    # ---- Pipeline loading ----
+    print(f"Loading pipeline with {dtype_name.upper()} precision ...")
     torch.cuda.synchronize()
     load_start = time.time()
 
     pipe = Cosmos2_5_PredictBasePipeline.from_pretrained(
-        MODEL_ID,
-        revision=REVISION,
-        torch_dtype=dtype,
+        MODEL_ID, revision=REVISION, torch_dtype=dtype
     )
     pipe = pipe.to("cuda")
 
     torch.cuda.synchronize()
-    load_time_s = time.time() - load_start
-    print(f"[{dtype_name}] Pipeline loaded in {load_time_s:.2f}s")
+    load_end = time.time()
+    load_time_s = load_end - load_start
+    print(f"  Pipeline loaded in {load_time_s:.2f}s")
 
-    # Enable attention slicing to reduce peak VRAM pressure
+    # Enable attention slicing to reduce VRAM usage
     pipe.enable_attention_slicing()
-    print(f"[{dtype_name}] Attention slicing enabled")
 
-    # ------------------------------------------------------------------
-    # Reset peak memory stats before inference
-    # ------------------------------------------------------------------
+    # Reset peak memory tracking
     torch.cuda.reset_peak_memory_stats()
 
-    # ------------------------------------------------------------------
-    # Per-step timing callback
-    # ------------------------------------------------------------------
+    # ---- Per-step timing callback ----
     step_times = []
-    # Use a mutable container so the closure can update it
     step_start = [time.time()]
 
-    def step_callback(pipe, step_index, timestep, callback_kwargs):
+    def step_callback(pipeline, step_index, timestep, callback_kwargs):
         torch.cuda.synchronize()
         elapsed = time.time() - step_start[0]
         step_times.append(elapsed)
-        # Reset the start time for the next step
         step_start[0] = time.time()
+        if step_index < 5 or step_index % 10 == 0:
+            print(f"    Step {step_index}: {elapsed:.2f}s")
         return callback_kwargs
 
-    # ------------------------------------------------------------------
-    # Inference (timed)
-    # ------------------------------------------------------------------
-    print(f"[{dtype_name}] Running inference ({NUM_INFERENCE_STEPS} steps) ...")
+    # ---- Inference ----
+    print("Running inference ...")
     torch.cuda.synchronize()
-    infer_start = time.time()
+    step_start[0] = time.time()
+    inference_start = time.time()
 
     output = pipe(
         prompt=PROMPT,
@@ -223,304 +201,117 @@ def run_benchmark(dtype_name: str, dtype: torch.dtype, input_image_path: str) ->
     )
 
     torch.cuda.synchronize()
-    inference_time_s = time.time() - infer_start
-    print(f"[{dtype_name}] Inference completed in {inference_time_s:.2f}s")
+    inference_end = time.time()
+    inference_time_s = inference_end - inference_start
+    print(f"  Inference completed in {inference_time_s:.2f}s")
 
-    # ------------------------------------------------------------------
-    # Peak VRAM
-    # ------------------------------------------------------------------
+    # ---- Peak VRAM ----
     peak_vram_gb = torch.cuda.max_memory_allocated() / 1e9
-    print(f"[{dtype_name}] Peak VRAM: {peak_vram_gb:.2f} GB")
+    print(f"  Peak VRAM: {peak_vram_gb:.2f} GB")
 
-    # ------------------------------------------------------------------
-    # Extract frames
-    # ------------------------------------------------------------------
-    # output.frames is typically a list of PIL images or a list of lists.
-    raw_frames = output.frames
-    # Flatten one level if needed (some pipeline versions return [[frame, ...]])
-    if raw_frames and isinstance(raw_frames[0], list):
-        raw_frames = raw_frames[0]
-
-    frames_np = []
-    for frame in raw_frames:
-        if isinstance(frame, Image.Image):
-            frames_np.append(np.array(frame.convert("RGB"), dtype=np.uint8))
-        elif isinstance(frame, np.ndarray):
-            arr = frame
-            if arr.dtype != np.uint8:
-                # Assume [0, 1] float → scale to [0, 255]
-                arr = (arr * 255).clip(0, 255).astype(np.uint8)
-            frames_np.append(arr)
+    # ---- Extract frames ----
+    frames_raw = output.frames
+    # frames_raw may be a list of lists of PIL images, or a tensor
+    if isinstance(frames_raw, list):
+        # Typically [[PIL, PIL, ...]] — first element is the batch
+        if len(frames_raw) > 0 and isinstance(frames_raw[0], list):
+            pil_frames = frames_raw[0]
         else:
-            raise TypeError(f"Unexpected frame type: {type(frame)}")
+            pil_frames = frames_raw
+    else:
+        # Tensor path: convert to numpy
+        pil_frames = []
+        arr = frames_raw
+        if hasattr(arr, "cpu"):
+            arr = arr.cpu()
+        arr = np.array(arr)
+        if arr.ndim == 5:
+            arr = arr[0]  # remove batch dim
+        for i in range(arr.shape[0]):
+            frame = arr[i]
+            if frame.max() <= 1.0:
+                frame = (frame * 255).clip(0, 255).astype(np.uint8)
+            else:
+                frame = frame.clip(0, 255).astype(np.uint8)
+            pil_frames.append(Image.fromarray(frame))
 
-    num_actual_frames = len(frames_np)
-    print(f"[{dtype_name}] Extracted {num_actual_frames} frames")
+    num_output_frames = len(pil_frames)
+    print(f"  Generated {num_output_frames} frames")
 
-    # ------------------------------------------------------------------
-    # Save MP4 videos
-    # ------------------------------------------------------------------
-    path_5fps = f"{dtype_name}_cosmos_output_5fps.mp4"
-    path_16fps = f"{dtype_name}_cosmos_output_16fps.mp4"
+    # Convert to numpy uint8 arrays
+    np_frames = []
+    for f in pil_frames:
+        if isinstance(f, Image.Image):
+            np_frames.append(np.array(f, dtype=np.uint8))
+        else:
+            arr = np.array(f)
+            if arr.max() <= 1.0:
+                arr = (arr * 255).clip(0, 255)
+            np_frames.append(arr.astype(np.uint8))
 
-    print(f"[{dtype_name}] Saving {path_5fps} ...")
-    with imageio.get_writer(path_5fps, fps=FPS_SLOW, codec="libx264", quality=8) as writer:
-        for frame in frames_np:
-            writer.append_data(frame)
+    # ---- Save videos ----
+    video_path_slow = f"{dtype_name}_cosmos_output_5fps.mp4"
+    video_path_fast = f"{dtype_name}_cosmos_output_16fps.mp4"
 
-    print(f"[{dtype_name}] Saving {path_16fps} ...")
-    with imageio.get_writer(path_16fps, fps=FPS_FAST, codec="libx264", quality=8) as writer:
-        for frame in frames_np:
-            writer.append_data(frame)
+    print(f"  Saving {video_path_slow} ({FPS_SLOW} fps) ...")
+    iio.imwrite(video_path_slow, np.stack(np_frames), fps=FPS_SLOW, codec="h264")
 
-    # ------------------------------------------------------------------
-    # Save first and last frames as PNG
-    # ------------------------------------------------------------------
-    path_frame_first = f"{dtype_name}_frame_0000.png"
-    path_frame_last = f"{dtype_name}_frame_last.png"
+    print(f"  Saving {video_path_fast} ({FPS_FAST} fps) ...")
+    iio.imwrite(video_path_fast, np.stack(np_frames), fps=FPS_FAST, codec="h264")
 
-    Image.fromarray(frames_np[0]).save(path_frame_first)
-    Image.fromarray(frames_np[-1]).save(path_frame_last)
-    print(f"[{dtype_name}] Saved first frame: {path_frame_first}")
-    print(f"[{dtype_name}] Saved last frame:  {path_frame_last}")
+    # ---- Save first and last frames ----
+    frame_first_path = f"{dtype_name}_frame_0000.png"
+    frame_last_path = f"{dtype_name}_frame_last.png"
 
-    # ------------------------------------------------------------------
-    # Free VRAM
-    # ------------------------------------------------------------------
+    Image.fromarray(np_frames[0]).save(frame_first_path)
+    Image.fromarray(np_frames[-1]).save(frame_last_path)
+    print(f"  Saved {frame_first_path} and {frame_last_path}")
+
+    # ---- Cleanup ----
     del pipe
     torch.cuda.empty_cache()
-    print(f"[{dtype_name}] Pipeline deleted, VRAM cache cleared")
+    print("  Pipeline deleted, VRAM cache cleared.")
 
-    # ------------------------------------------------------------------
-    # Return results
-    # ------------------------------------------------------------------
-    return {
-        "dtype_name": dtype_name,
+    results = {
+        "dtype": dtype_name,
         "load_time_s": round(load_time_s, 3),
         "inference_time_s": round(inference_time_s, 3),
         "step_times": [round(t, 4) for t in step_times],
         "peak_vram_gb": round(peak_vram_gb, 2),
-        "num_frames": num_actual_frames,
-        "output_5fps": path_5fps,
-        "output_16fps": path_16fps,
-        "frame_first": path_frame_first,
-        "frame_last": path_frame_last,
+        "num_frames": num_output_frames,
+        "video_5fps": video_path_slow,
+        "video_16fps": video_path_fast,
+        "frame_first": frame_first_path,
+        "frame_last": frame_last_path,
     }
+    return results
 
 
-# -----------------------------------------------------------------------------
-# SECTION 5: Main block
-# -----------------------------------------------------------------------------
-
-def _step_timing_table(step_times: list, label: str) -> str:
-    """Return a markdown table of per-step timings."""
-    lines = [
-        f"### Per-step timing — {label}",
-        "",
-        "| Step # | Time (s) | Note |",
-        "|-------:|---------:|------|",
-    ]
-    for i, t in enumerate(step_times):
-        note = "JIT / XLA warmup" if i == 0 else ""
-        lines.append(f"| {i:6d} | {t:8.4f} | {note} |")
-    return "\n".join(lines)
-
-
-def _step_stats(step_times: list) -> dict:
-    """Return mean/min/max excluding the first step (JIT warmup)."""
-    if len(step_times) <= 1:
-        warm_times = step_times
-    else:
-        warm_times = step_times[1:]
-
-    if not warm_times:
-        return {"mean": 0.0, "min": 0.0, "max": 0.0, "throughput_steps_per_s": 0.0}
-
-    mean_t = float(np.mean(warm_times))
-    min_t = float(np.min(warm_times))
-    max_t = float(np.max(warm_times))
-    throughput = 1.0 / mean_t if mean_t > 0 else 0.0
-
-    return {
-        "mean": round(mean_t, 4),
-        "min": round(min_t, 4),
-        "max": round(max_t, 4),
-        "throughput_steps_per_s": round(throughput, 4),
-    }
-
-
-def build_markdown_report(sys_info: dict, bf16_results: dict, fp16_results: dict) -> str:
-    """Assemble the full benchmark report in markdown."""
-    lines = []
-
-    # 1. Header
-    lines += [
-        "# Cosmos 2.5 Predict 14B — AMD MI300X Benchmark Results",
-        "",
-    ]
-
-    # 2. System info table
-    lines += [
-        "## System Information",
-        "",
-        "| Property | Value |",
-        "|----------|-------|",
-        f"| GPU | {sys_info['gpu_name']} |",
-        f"| VRAM | {sys_info['vram_gb']} GB |",
-        f"| ROCm Version | {sys_info['rocm_version']} |",
-        f"| PyTorch Version | {sys_info['torch_version']} |",
-        f"| Python Version | {sys_info['python_version']} |",
-        f"| Benchmark Date | {sys_info['timestamp']} |",
-        "",
-    ]
-
-    # 3. Benchmark configuration table
-    lines += [
-        "## Benchmark Configuration",
-        "",
-        "| Parameter | Value |",
-        "|-----------|-------|",
-        f"| Model | `{MODEL_ID}` |",
-        f"| Revision | `{REVISION}` |",
-        f"| Frames | {NUM_FRAMES} |",
-        f"| Resolution | {WIDTH}×{HEIGHT} |",
-        f"| Inference Steps | {NUM_INFERENCE_STEPS} |",
-        f"| Guidance Scale | {GUIDANCE_SCALE} |",
-        f"| Prompt | {PROMPT} |",
-        f"| Negative Prompt | {NEGATIVE_PROMPT} |",
-        "",
-    ]
-
-    # 4. Results summary table
-    lines += [
-        "## Results Summary",
-        "",
-        "| Precision | Load Time (s) | Inference Time (s) | Peak VRAM (GB) | Frames |",
-        "|-----------|:-------------:|:------------------:|:--------------:|:------:|",
-        (
-            f"| BF16 | {bf16_results['load_time_s']:.2f} | "
-            f"{bf16_results['inference_time_s']:.2f} | "
-            f"{bf16_results['peak_vram_gb']:.2f} | "
-            f"{bf16_results['num_frames']} |"
-        ),
-        (
-            f"| FP16 | {fp16_results['load_time_s']:.2f} | "
-            f"{fp16_results['inference_time_s']:.2f} | "
-            f"{fp16_results['peak_vram_gb']:.2f} | "
-            f"{fp16_results['num_frames']} |"
-        ),
-        "",
-    ]
-
-    # 5. Per-step timing tables
-    lines += [
-        "## Per-step Timing",
-        "",
-        _step_timing_table(bf16_results["step_times"], "BF16"),
-        "",
-        _step_timing_table(fp16_results["step_times"], "FP16"),
-        "",
-    ]
-
-    # 6. Statistical summary
-    bf16_stats = _step_stats(bf16_results["step_times"])
-    fp16_stats = _step_stats(fp16_results["step_times"])
-
-    lines += [
-        "## Statistical Summary (excluding step 0 — JIT warmup)",
-        "",
-        "| Precision | Mean Step (s) | Min Step (s) | Max Step (s) | Throughput (steps/s) |",
-        "|-----------|:-------------:|:------------:|:------------:|:--------------------:|",
-        (
-            f"| BF16 | {bf16_stats['mean']:.4f} | "
-            f"{bf16_stats['min']:.4f} | "
-            f"{bf16_stats['max']:.4f} | "
-            f"{bf16_stats['throughput_steps_per_s']:.4f} |"
-        ),
-        (
-            f"| FP16 | {fp16_stats['mean']:.4f} | "
-            f"{fp16_stats['min']:.4f} | "
-            f"{fp16_stats['max']:.4f} | "
-            f"{fp16_stats['throughput_steps_per_s']:.4f} |"
-        ),
-        "",
-    ]
-
-    # 7. Output file paths
-    lines += [
-        "## Output Files",
-        "",
-        "### BF16",
-        f"- Video (5 fps):  `{bf16_results['output_5fps']}`",
-        f"- Video (16 fps): `{bf16_results['output_16fps']}`",
-        f"- First frame:    `{bf16_results['frame_first']}`",
-        f"- Last frame:     `{bf16_results['frame_last']}`",
-        "",
-        "### FP16",
-        f"- Video (5 fps):  `{fp16_results['output_5fps']}`",
-        f"- Video (16 fps): `{fp16_results['output_16fps']}`",
-        f"- First frame:    `{fp16_results['frame_first']}`",
-        f"- Last frame:     `{fp16_results['frame_last']}`",
-        "",
-    ]
-
-    # 8. Notes
-    lines += [
-        "## Notes",
-        "",
-        "- **Step 0 — JIT / XLA warmup**: The very first diffusion step triggers HIP kernel "
-        "compilation and graph tracing. On MI300X this warmup step typically takes ~174 s "
-        "regardless of model precision. All subsequent steps are substantially faster.",
-        "- Attention slicing (`pipe.enable_attention_slicing()`) is used to lower peak VRAM "
-        "at a small throughput cost.",
-        "- `torch.cuda.empty_cache()` is called between BF16 and FP16 runs to release "
-        "cached allocations.",
-        "- The HIP runtime uses the `\"cuda\"` device string (HIP/ROCm maps it transparently "
-        "on AMD hardware).",
-        "",
-    ]
-
-    return "\n".join(lines)
-
-
+# =============================================================================
+# 5. Main block
+# =============================================================================
 if __name__ == "__main__":
-    # ------------------------------------------------------------------
-    # Collect and print system information
-    # ------------------------------------------------------------------
+    # Collect system info
     sys_info = collect_system_info()
 
-    print("\n" + "=" * 70)
+    print("=" * 70)
     print("  Cosmos 2.5 Predict 14B — AMD MI300X Benchmark")
     print("=" * 70)
-    print(f"  GPU           : {sys_info['gpu_name']}")
-    print(f"  VRAM          : {sys_info['vram_gb']} GB")
-    print(f"  ROCm          : {sys_info['rocm_version']}")
-    print(f"  PyTorch       : {sys_info['torch_version']}")
-    print(f"  Python        : {sys_info['python_version']}")
-    print(f"  Timestamp     : {sys_info['timestamp']}")
-    print("=" * 70 + "\n")
+    print(f"  GPU:        {sys_info['gpu_name']}")
+    print(f"  VRAM:       {sys_info['vram_gb']} GB")
+    print(f"  ROCm:       {sys_info['rocm_version']}")
+    print(f"  PyTorch:    {sys_info['pytorch_version']}")
+    print(f"  Python:     {sys_info['python_version']}")
+    print(f"  Date:       {sys_info['date']}")
+    print("=" * 70)
 
-    # ------------------------------------------------------------------
     # Run benchmarks
-    # ------------------------------------------------------------------
     bf16_results = run_benchmark("bf16", torch.bfloat16, "input_image.png")
     fp16_results = run_benchmark("fp16", torch.float16, "input_image.png")
 
-    # ------------------------------------------------------------------
-    # Build and save markdown report
-    # ------------------------------------------------------------------
-    md_report = build_markdown_report(sys_info, bf16_results, fp16_results)
-    md_path = "cosmos_benchmark_results.md"
-    with open(md_path, "w", encoding="utf-8") as fh:
-        fh.write(md_report)
-    print(f"\nMarkdown report saved: {md_path}")
-
-    # ------------------------------------------------------------------
-    # Save JSON results
-    # ------------------------------------------------------------------
-    json_payload = {
+    all_results = {
         "system_info": sys_info,
-        "benchmark_config": {
+        "config": {
             "model_id": MODEL_ID,
             "revision": REVISION,
             "num_frames": NUM_FRAMES,
@@ -530,38 +321,184 @@ if __name__ == "__main__":
             "guidance_scale": GUIDANCE_SCALE,
             "prompt": PROMPT,
             "negative_prompt": NEGATIVE_PROMPT,
-            "fps_slow": FPS_SLOW,
-            "fps_fast": FPS_FAST,
         },
         "bf16": bf16_results,
         "fp16": fp16_results,
-        "statistics": {
-            "bf16": _step_stats(bf16_results["step_times"]),
-            "fp16": _step_stats(fp16_results["step_times"]),
-        },
     }
 
-    json_path = "cosmos_benchmark_results.json"
-    with open(json_path, "w", encoding="utf-8") as fh:
-        json.dump(json_payload, fh, indent=2)
-    print(f"JSON results saved:   {json_path}")
+    # ---- Generate Markdown Report ----
+    def _step_table(step_times):
+        """Generate a markdown table for per-step timings."""
+        lines = []
+        lines.append("| Step | Seconds | Note |")
+        lines.append("|-----:|--------:|------|")
+        for i, t in enumerate(step_times):
+            note = "JIT warmup" if i == 0 else ""
+            lines.append(f"| {i} | {t:.4f} | {note} |")
+        return "\n".join(lines)
 
-    # ------------------------------------------------------------------
-    # Console summary
-    # ------------------------------------------------------------------
+    def _step_stats(step_times):
+        """Compute stats excluding step 0 (JIT warmup)."""
+        if len(step_times) <= 1:
+            return {"mean": 0.0, "min_val": 0.0, "max_val": 0.0, "throughput": 0.0}
+        steady = step_times[1:]
+        mean_t = sum(steady) / len(steady)
+        min_t = min(steady)
+        max_t = max(steady)
+        throughput = 1.0 / mean_t if mean_t > 0 else 0.0
+        return {
+            "mean": round(mean_t, 4),
+            "min_val": round(min_t, 4),
+            "max_val": round(max_t, 4),
+            "throughput": round(throughput, 4),
+        }
+
+    bf16_stats = _step_stats(bf16_results["step_times"])
+    fp16_stats = _step_stats(fp16_results["step_times"])
+
+    md_lines = []
+    md_lines.append("# Cosmos 2.5 Predict 14B — AMD MI300X Benchmark Results\n")
+
+    # System Info
+    md_lines.append("## System Information\n")
+    md_lines.append("| Property | Value |")
+    md_lines.append("|----------|-------|")
+    md_lines.append(f"| GPU | {sys_info['gpu_name']} |")
+    md_lines.append(f"| VRAM | {sys_info['vram_gb']} GB |")
+    md_lines.append(f"| ROCm | {sys_info['rocm_version']} |")
+    md_lines.append(f"| PyTorch | {sys_info['pytorch_version']} |")
+    md_lines.append(f"| Python | {sys_info['python_version']} |")
+    md_lines.append(f"| Date | {sys_info['date']} |")
+    md_lines.append("")
+
+    # Benchmark Configuration
+    md_lines.append("## Benchmark Configuration\n")
+    md_lines.append("| Parameter | Value |")
+    md_lines.append("|-----------|-------|")
+    md_lines.append(f"| Model | `{MODEL_ID}` |")
+    md_lines.append(f"| Revision | `{REVISION}` |")
+    md_lines.append(f"| Frames | {NUM_FRAMES} |")
+    md_lines.append(f"| Resolution | {WIDTH}x{HEIGHT} |")
+    md_lines.append(f"| Inference Steps | {NUM_INFERENCE_STEPS} |")
+    md_lines.append(f"| Guidance Scale | {GUIDANCE_SCALE} |")
+    md_lines.append(f"| Prompt | {PROMPT} |")
+    md_lines.append(f"| Negative Prompt | {NEGATIVE_PROMPT} |")
+    md_lines.append("")
+
+    # Results Summary
+    md_lines.append("## Results Summary\n")
+    md_lines.append("| Precision | Load Time (s) | Inference Time (s) | Peak VRAM (GB) | Frames |")
+    md_lines.append("|-----------|-------------:|-------------------:|---------------:|-------:|")
+    md_lines.append(
+        f"| BF16 | {bf16_results['load_time_s']:.3f} | {bf16_results['inference_time_s']:.3f} "
+        f"| {bf16_results['peak_vram_gb']:.2f} | {bf16_results['num_frames']} |"
+    )
+    md_lines.append(
+        f"| FP16 | {fp16_results['load_time_s']:.3f} | {fp16_results['inference_time_s']:.3f} "
+        f"| {fp16_results['peak_vram_gb']:.2f} | {fp16_results['num_frames']} |"
+    )
+    md_lines.append("")
+
+    # Per-step timing — BF16
+    md_lines.append("## Per-Step Timing — BF16\n")
+    md_lines.append(_step_table(bf16_results["step_times"]))
+    md_lines.append("")
+
+    # Per-step timing — FP16
+    md_lines.append("## Per-Step Timing — FP16\n")
+    md_lines.append(_step_table(fp16_results["step_times"]))
+    md_lines.append("")
+
+    # Statistical Summary
+    md_lines.append("## Statistical Summary (excluding step 0 JIT warmup)\n")
+    md_lines.append("| Metric | BF16 | FP16 |")
+    md_lines.append("|--------|-----:|-----:|")
+    md_lines.append(f"| Mean step time (s) | {bf16_stats['mean']:.4f} | {fp16_stats['mean']:.4f} |")
+    md_lines.append(f"| Min step time (s) | {bf16_stats['min_val']:.4f} | {fp16_stats['min_val']:.4f} |")
+    md_lines.append(f"| Max step time (s) | {bf16_stats['max_val']:.4f} | {fp16_stats['max_val']:.4f} |")
+    md_lines.append(
+        f"| Throughput (steps/s) | {bf16_stats['throughput']:.4f} | {fp16_stats['throughput']:.4f} |"
+    )
+    md_lines.append("")
+
+    # Output Files
+    md_lines.append("## Output Files\n")
+    md_lines.append("### BF16\n")
+    md_lines.append(f"- Video (5 fps): `{bf16_results['video_5fps']}`")
+    md_lines.append(f"- Video (16 fps): `{bf16_results['video_16fps']}`")
+    md_lines.append(f"- First frame: `{bf16_results['frame_first']}`")
+    md_lines.append(f"- Last frame: `{bf16_results['frame_last']}`")
+    md_lines.append("")
+    md_lines.append("### FP16\n")
+    md_lines.append(f"- Video (5 fps): `{fp16_results['video_5fps']}`")
+    md_lines.append(f"- Video (16 fps): `{fp16_results['video_16fps']}`")
+    md_lines.append(f"- First frame: `{fp16_results['frame_first']}`")
+    md_lines.append(f"- Last frame: `{fp16_results['frame_last']}`")
+    md_lines.append("")
+
+    # Notes
+    md_lines.append("## Notes\n")
+    md_lines.append(
+        "- **JIT warmup**: The first inference step (step 0) includes JIT compilation overhead "
+        "and is expected to take significantly longer than subsequent steps (~174s is typical "
+        "on MI300X for this model). This step is excluded from the statistical summary above."
+    )
+    md_lines.append(
+        "- The `cosmos_guardrail` safety checker has been replaced with a no-op implementation "
+        "to allow benchmarking without the guardrail dependency."
+    )
+    md_lines.append(
+        "- Attention slicing is enabled to reduce peak VRAM consumption."
+    )
+    md_lines.append(
+        "- All timings use `torch.cuda.synchronize()` to ensure accurate measurement on GPU."
+    )
+    md_lines.append("")
+
+    md_report = "\n".join(md_lines)
+
+    with open("cosmos_benchmark_results.md", "w") as f:
+        f.write(md_report)
+    print("\nMarkdown report saved to cosmos_benchmark_results.md")
+
+    # ---- Save JSON ----
+    all_results["bf16_stats"] = bf16_stats
+    all_results["fp16_stats"] = fp16_stats
+
+    with open("cosmos_benchmark_results.json", "w") as f:
+        json.dump(all_results, indent=2, fp=f)
+    print("JSON results saved to cosmos_benchmark_results.json")
+
+    # ---- Final console summary ----
     print("\n" + "=" * 70)
     print("  FINAL SUMMARY")
     print("=" * 70)
-    print(f"  {'Precision':<12} {'Load (s)':>10} {'Infer (s)':>12} {'Peak VRAM':>12} {'Frames':>8}")
-    print(f"  {'-'*12} {'-'*10} {'-'*12} {'-'*12} {'-'*8}")
-    for res in (bf16_results, fp16_results):
-        print(
-            f"  {res['dtype_name'].upper():<12}"
-            f" {res['load_time_s']:>10.2f}"
-            f" {res['inference_time_s']:>12.2f}"
-            f" {res['peak_vram_gb']:>11.2f}G"
-            f" {res['num_frames']:>8}"
-        )
+    print(f"  {'Metric':<30} {'BF16':>15} {'FP16':>15}")
+    print(f"  {'-'*30} {'-'*15} {'-'*15}")
+    print(
+        f"  {'Load time (s)':<30} {bf16_results['load_time_s']:>15.3f} "
+        f"{fp16_results['load_time_s']:>15.3f}"
+    )
+    print(
+        f"  {'Inference time (s)':<30} {bf16_results['inference_time_s']:>15.3f} "
+        f"{fp16_results['inference_time_s']:>15.3f}"
+    )
+    print(
+        f"  {'Peak VRAM (GB)':<30} {bf16_results['peak_vram_gb']:>15.2f} "
+        f"{fp16_results['peak_vram_gb']:>15.2f}"
+    )
+    print(
+        f"  {'Mean step time (s)':<30} {bf16_stats['mean']:>15.4f} "
+        f"{fp16_stats['mean']:>15.4f}"
+    )
+    print(
+        f"  {'Throughput (steps/s)':<30} {bf16_stats['throughput']:>15.4f} "
+        f"{fp16_stats['throughput']:>15.4f}"
+    )
+    print(
+        f"  {'Frames generated':<30} {bf16_results['num_frames']:>15} "
+        f"{fp16_results['num_frames']:>15}"
+    )
     print("=" * 70)
-    print(f"\nOutputs written to:  {md_path}  |  {json_path}")
-    print("Done.\n")
+    print("  Benchmark complete.")
+    print("=" * 70)
