@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Cosmos 2.5 Predict 14B inference benchmark for AMD Instinct MI300X (ROCm/HIP).
 
+Benchmarks the ``nvidia/Cosmos-Predict2-14B-Video2World`` model loaded via
+HuggingFace Diffusers, running BF16 first then FP16 on a single MI300X GPU.
+
 Structure
 ---------
   1. Monkeypatch block  — MUST execute before any diffusers import
@@ -16,24 +19,22 @@ Structure
 """
 
 # ==============================================================================
-# 1. MONKEYPATCH BLOCK
-#    Executed before ANY diffusers import so that every internal import of
-#    CosmosSafetyChecker resolves to our no-op replacement, preventing the
-#    safety-checker model from ever being downloaded or loaded.
+# 1. MONKEYPATCH BLOCK  (MUST be first — before ANY diffusers import)
+#    Replaces CosmosSafetyChecker with a no-op class so that the safety-checker
+#    model weights are never downloaded, loaded, or executed.
 # ==============================================================================
 import sys
 import types
 
 
 class _NoOpSafetyChecker:
-    """Drop-in replacement for CosmosSafetyChecker — approves everything."""
+    """Drop-in replacement for CosmosSafetyChecker — returns inputs unchanged."""
 
     def __init__(self, *args, **kwargs):
         pass  # accept and discard all constructor arguments
 
     def __call__(self, *args, **kwargs):
-        # Called like a function: return images/latents unchanged.
-        # The real checker returns (images, has_nsfw_concept) — match that.
+        # The real checker returns (images, has_nsfw_concept) — match that API.
         images = kwargs.get("images", args[0] if args else None)
         if images is not None:
             return images, [False] * (len(images) if hasattr(images, "__len__") else 1)
@@ -45,14 +46,22 @@ class _NoOpSafetyChecker:
     def to(self, *args, **kwargs):
         return self  # fluent interface — no-op
 
+    def eval(self, *args, **kwargs):
+        return self
+
     def check_text_safety(self, prompt: str) -> bool:
         return True
 
     def check_video_safety(self, frames) -> bool:
         return True
 
+    @classmethod
+    def from_pretrained(cls, *args, **kwargs):
+        return cls()
+
 
 def _make_fake_module(name: str) -> types.ModuleType:
+    """Create a synthetic module that exports ``CosmosSafetyChecker`` as no-op."""
     mod = types.ModuleType(name)
     mod.CosmosSafetyChecker = _NoOpSafetyChecker  # type: ignore[attr-defined]
     return mod
@@ -71,7 +80,7 @@ for _mod_name in (
 print("[monkeypatch] CosmosSafetyChecker replaced with no-op across all known paths.")
 
 # ==============================================================================
-# 2. STANDARD IMPORTS  (diffusers imported only after monkeypatch is live)
+# 2. STANDARD IMPORTS  (diffusers imported only AFTER monkeypatch is live)
 # ==============================================================================
 import datetime
 import json
@@ -113,11 +122,12 @@ INPUT_IMAGE_PATH = "input_image.png"
 # 4. PIPELINE LOADING HELPER
 # ==============================================================================
 
-def load_pipeline(dtype: torch.dtype) -> tuple:
-    """Load the Cosmos pipeline for *dtype* and return (pipe, load_time_s).
 
-    Moves the full model to CUDA.  Records wall time with synchronised
-    CUDA barriers so ROCm/HIP timing is accurate.
+def load_pipeline(dtype: torch.dtype) -> tuple:
+    """Load the Cosmos pipeline for *dtype* and return ``(pipe, load_time_s)``.
+
+    Moves the full model to CUDA.  Uses ``torch.cuda.synchronize()`` before
+    every timing measurement so that ROCm/HIP timings are accurate.
     """
     dtype_label = "BF16" if dtype == torch.bfloat16 else "FP16"
     print(f"  [{dtype_label}] Loading pipeline from '{MODEL_ID}' …")
@@ -142,32 +152,48 @@ def load_pipeline(dtype: torch.dtype) -> tuple:
 # 5. PER-STEP TIMING CALLBACK FACTORY
 # ==============================================================================
 
-def make_timing_callback() -> tuple:
-    """Return (step_times: list[float], callback_fn) for use with the pipeline.
 
-    The callback is passed to *callback_on_step_end*.  It records the elapsed
-    wall time for *each completed denoising step* including the very last one.
+def make_timing_callback(infer_start_time: list) -> tuple:
+    """Return ``(step_times, callback_fn)`` for use with the pipeline.
+
+    *infer_start_time* is a single-element list ``[float]`` that the caller
+    populates with the synchronised wall-clock time immediately before calling
+    ``pipe(…)``.  The callback uses it as the reference for step 0.
+
+    The callback is passed to ``callback_on_step_end``.  It fires once after
+    **each** completed denoising step and records that step's wall-clock
+    duration.  ``torch.cuda.synchronize()`` is called before every
+    ``time.time()`` to guarantee accuracy on ROCm/HIP.
 
     Design
     ------
-    * We record the *end* of each step (not the start of the next one), so
-      every step — including step 34 — gets an entry.
-    * A per-call ``torch.cuda.synchronize()`` is inserted before every
-      ``time.time()`` call to guarantee accuracy under ROCm/HIP lazy execution.
+    * ``_prev_time[0]`` starts as ``infer_start_time[0]`` (set by the caller
+      just before pipeline invocation) so that the *very first* callback
+      correctly measures step 0 from the true start of denoising.
+    * Every subsequent callback measures the delta since the previous one.
+    * Because ``callback_on_step_end`` fires for **every** step (including the
+      last one), no manual "append the final step" fixup is needed.
     """
     step_times: list = []
-    _step_start: list = [None]  # mutable container for closure writes
+    # Mutable container — written to by the closure.  Initialised to None;
+    # the first callback invocation bootstraps it from *infer_start_time*.
+    _prev_time: list = [None]
 
     def _callback(pipe, step_idx: int, timestep, callback_kwargs: dict) -> dict:
         torch.cuda.synchronize()
         now = time.time()
 
-        # Record completed step duration (skip recording for step 0 start).
-        if _step_start[0] is not None:
-            step_times.append(now - _step_start[0])
+        # Bootstrap: the first callback fires after step 0 completes.
+        if _prev_time[0] is None:
+            _prev_time[0] = infer_start_time[0]
 
-        # Stamp the start of the current (just-begun) step.
-        _step_start[0] = now
+        step_times.append(now - _prev_time[0])
+        _prev_time[0] = now
+
+        if (step_idx + 1) % 5 == 0 or step_idx == 0:
+            print(f"    step {step_idx + 1:>3d}/{NUM_INFERENCE_STEPS}  "
+                  f"({step_times[-1]:.3f} s)")
+
         return callback_kwargs
 
     return step_times, _callback
@@ -177,11 +203,12 @@ def make_timing_callback() -> tuple:
 # 6. INPUT IMAGE HELPER
 # ==============================================================================
 
-def load_input_image(path: str = INPUT_IMAGE_PATH) -> tuple:
-    """Load (or synthesise) the conditioning image; return (PIL.Image, prep_s).
 
-    If the file exists it is resized to (WIDTH × HEIGHT).  Otherwise a solid
-    grey fallback is created so the benchmark can run standalone.
+def load_input_image(path: str = INPUT_IMAGE_PATH) -> tuple:
+    """Load (or synthesise) the conditioning image; return ``(PIL.Image, prep_s)``.
+
+    If the file exists it is resized to ``(WIDTH × HEIGHT)``.  Otherwise a solid
+    grey fallback is created so the benchmark can always run standalone.
     """
     print(f"  Pre-processing input image from '{path}' …")
     torch.cuda.synchronize()
@@ -190,6 +217,7 @@ def load_input_image(path: str = INPUT_IMAGE_PATH) -> tuple:
     if os.path.exists(path):
         img = Image.open(path).convert("RGB").resize((WIDTH, HEIGHT),
                                                       Image.LANCZOS)
+        print(f"  Loaded existing image '{path}', resized to {WIDTH}×{HEIGHT}.")
     else:
         print(f"  WARNING: '{path}' not found — using solid-grey fallback image.")
         img = Image.new("RGB", (WIDTH, HEIGHT), color=(128, 128, 128))
@@ -204,8 +232,9 @@ def load_input_image(path: str = INPUT_IMAGE_PATH) -> tuple:
 # 7. SINGLE-PRECISION INFERENCE RUNNER
 # ==============================================================================
 
+
 def run_inference(precision: str) -> dict:
-    """Run a complete benchmark pass for *precision* ('bf16' or 'fp16').
+    """Run a complete benchmark pass for *precision* (``'bf16'`` or ``'fp16'``).
 
     Steps performed
     ---------------
@@ -237,21 +266,24 @@ def run_inference(precision: str) -> dict:
 
     pipe = None
     try:
-        # ── 7a. Load pipeline ──────────────────────────────────────────────
+        # ── a. Load pipeline ───────────────────────────────────────────────
         pipe, load_time = load_pipeline(dtype)
         results["load_time_s"] = load_time
 
-        # ── 7b. Input image ────────────────────────────────────────────────
+        # ── b. Input image ─────────────────────────────────────────────────
         input_image, prep_time = load_input_image()
         results["prep_time_s"] = prep_time
 
-        # ── 7c. Reset VRAM peak stats ──────────────────────────────────────
+        # ── c. Reset VRAM peak stats ───────────────────────────────────────
         torch.cuda.reset_peak_memory_stats()
 
-        # ── 7d. Build timing callback ──────────────────────────────────────
-        step_times, timing_callback = make_timing_callback()
+        # ── d. Build timing callback ───────────────────────────────────────
+        # The start-time list is populated just before pipe() so the callback
+        # can accurately measure step 0 from the true denoising start.
+        infer_start_time: list = [0.0]
+        step_times, timing_callback = make_timing_callback(infer_start_time)
 
-        # ── 7e. Run inference ──────────────────────────────────────────────
+        # ── e. Run inference ───────────────────────────────────────────────
         print(f"  [{dtype_label}] Starting inference  "
               f"({NUM_INFERENCE_STEPS} steps, {NUM_FRAMES} frames) …")
 
@@ -259,6 +291,7 @@ def run_inference(precision: str) -> dict:
 
         torch.cuda.synchronize()
         t_infer_start = time.time()
+        infer_start_time[0] = t_infer_start  # share with callback closure
 
         output = pipe(
             prompt=POSITIVE_PROMPT,
@@ -273,18 +306,8 @@ def run_inference(precision: str) -> dict:
             callback_on_step_end=timing_callback,
         )
 
-        # Flush the last step time (the callback only fires on step *start*,
-        # so the final step's duration is captured here).
         torch.cuda.synchronize()
         t_infer_end = time.time()
-
-        # If the callback recorded N-1 entries, append the last step manually.
-        if step_times and len(step_times) < NUM_INFERENCE_STEPS:
-            # We have a _step_start value inside the closure; derive it from
-            # the total time minus the sum already captured.
-            elapsed_last = t_infer_end - t_infer_start - sum(step_times)
-            if elapsed_last > 0:
-                step_times.append(elapsed_last)
 
         inference_time = t_infer_end - t_infer_start
         print(f"  [{dtype_label}] Inference complete in {inference_time:.2f} s")
@@ -292,7 +315,7 @@ def run_inference(precision: str) -> dict:
         results["inference_time_s"] = inference_time
         results["step_times_s"]     = list(step_times)
 
-        # ── 7f. VRAM snapshot ──────────────────────────────────────────────
+        # ── f. VRAM snapshot ───────────────────────────────────────────────
         vram_used     = torch.cuda.max_memory_allocated() / (1024 ** 3)
         vram_reserved = torch.cuda.memory_reserved()      / (1024 ** 3)
         results["vram_used_gb"]     = vram_used
@@ -300,7 +323,8 @@ def run_inference(precision: str) -> dict:
         print(f"  [{dtype_label}] Peak VRAM  allocated={vram_used:.2f} GB  "
               f"reserved={vram_reserved:.2f} GB")
 
-        # ── 7g. Decode frames ──────────────────────────────────────────────
+        # ── g. Decode frames ───────────────────────────────────────────────
+        print(f"  [{dtype_label}] Decoding output frames …")
         raw_frames = output.frames
 
         if isinstance(raw_frames, torch.Tensor):
@@ -331,17 +355,23 @@ def run_inference(precision: str) -> dict:
         if not pil_frames:
             raise ValueError("No frames decoded from pipeline output.")
 
-        # ── 7h. Save output files ──────────────────────────────────────────
+        print(f"  [{dtype_label}] Decoded {len(pil_frames)} frames.")
+
+        # ── h. Save output files ───────────────────────────────────────────
         print(f"  [{dtype_label}] Saving output files …")
         torch.cuda.synchronize()
         t_save_start = time.time()
 
         frames_np_list = [np.array(f, dtype=np.uint8) for f in pil_frames]
 
-        mp4_5fps  = f"cosmos_output_{precision}_5fps.mp4"
-        mp4_16fps = f"cosmos_output_{precision}_16fps.mp4"
         first_png = f"cosmos_first_frame_{precision}.png"
         last_png  = f"cosmos_last_frame_{precision}.png"
+        mp4_5fps  = f"cosmos_output_{precision}_5fps.mp4"
+        mp4_16fps = f"cosmos_output_{precision}_16fps.mp4"
+
+        # Save first and last frames as PNG
+        pil_frames[0].save(first_png)
+        pil_frames[-1].save(last_png)
 
         # Save videos using imageio (v2-compatible API works with imageio-ffmpeg)
         imageio.mimwrite(mp4_5fps,  frames_np_list, fps=5,  codec="libx264",
@@ -349,18 +379,14 @@ def run_inference(precision: str) -> dict:
         imageio.mimwrite(mp4_16fps, frames_np_list, fps=16, codec="libx264",
                          quality=8, macro_block_size=None)
 
-        # Save first and last frames as PNG
-        pil_frames[0].save(first_png)
-        pil_frames[-1].save(last_png)
-
         torch.cuda.synchronize()
         save_time = time.time() - t_save_start
         print(f"  [{dtype_label}] Files saved in {save_time:.2f} s")
 
         results["save_time_s"]  = save_time
-        results["output_files"] = [mp4_5fps, mp4_16fps, first_png, last_png]
-        for f in results["output_files"]:
-            print(f"    → {f}")
+        results["output_files"] = [first_png, last_png, mp4_5fps, mp4_16fps]
+        for fname in results["output_files"]:
+            print(f"    → {fname}")
 
     except Exception:
         error_msg = traceback.format_exc()
@@ -368,14 +394,14 @@ def run_inference(precision: str) -> dict:
         results["error"] = error_msg
 
     finally:
-        # ── 7i. Free VRAM unconditionally before next pass ─────────────────
+        # ── i. Free VRAM unconditionally before next pass ──────────────────
         if pipe is not None:
             try:
                 del pipe
             except Exception:
                 pass
         torch.cuda.empty_cache()
-        print(f"  [{dtype_label}] CUDA cache cleared.")
+        print(f"  [{dtype_label}] CUDA cache cleared.\n")
 
     return results
 
@@ -383,6 +409,7 @@ def run_inference(precision: str) -> dict:
 # ==============================================================================
 # 8. SYSTEM-INFO COLLECTOR
 # ==============================================================================
+
 
 def collect_sysinfo() -> dict:
     """Return an ordered dict of host / runtime facts for the reports."""
@@ -415,8 +442,9 @@ def collect_sysinfo() -> dict:
 # 9. REPORT WRITERS
 # ==============================================================================
 
+
 def _fmt(value, unit: str = "s", decimals: int = 3) -> str:
-    """Format a number with unit, or return 'N/A' if value is None."""
+    """Format a number with unit, or return ``'N/A'`` if value is ``None``."""
     if value is None:
         return "N/A"
     return f"{value:.{decimals}f} {unit}"
@@ -426,8 +454,9 @@ def _fmt(value, unit: str = "s", decimals: int = 3) -> str:
 # 9a. Markdown report
 # ------------------------------------------------------------------------------
 
+
 def write_markdown_report(all_results: list, sysinfo: dict) -> str:
-    """Write cosmos_benchmark_results.md; return the file path."""
+    """Write ``cosmos_benchmark_results.md``; return the file path."""
     lines: list = []
 
     # Title & timestamp
@@ -478,7 +507,7 @@ def write_markdown_report(all_results: list, sysinfo: dict) -> str:
 
         lines.append("")
 
-        # Per-step denoising times
+        # Per-step denoising times (all 35 steps)
         step_times = r.get("step_times_s", [])
         if step_times:
             lines += ["### Per-Step Denoising Times", ""]
@@ -504,8 +533,8 @@ def write_markdown_report(all_results: list, sysinfo: dict) -> str:
         out_files = r.get("output_files", [])
         if out_files:
             lines += ["### Output Files", ""]
-            for f in out_files:
-                lines.append(f"- `{f}`")
+            for fname in out_files:
+                lines.append(f"- `{fname}`")
             lines.append("")
 
     # ── Side-by-side comparison table ────────────────────────────────────────
@@ -530,13 +559,25 @@ def write_markdown_report(all_results: list, sysinfo: dict) -> str:
         lines.append(f"| {label} | {bf16_val} | {fp16_val} |")
 
     # Throughput row
-    def _throughput(r):
-        t = r.get("inference_time_s")
+    def _throughput(r_dict):
+        t = r_dict.get("inference_time_s")
         return f"{NUM_INFERENCE_STEPS / t:.3f} steps/s" if t and t > 0 else "N/A"
 
     lines.append(
         f"| Throughput | {_throughput(by_prec.get('bf16', {}))} | "
         f"{_throughput(by_prec.get('fp16', {}))} |"
+    )
+
+    # Average step time (excl. JIT) comparison
+    def _avg_step(r_dict):
+        st = r_dict.get("step_times_s", [])
+        if len(st) > 1:
+            return f"{sum(st[1:]) / len(st[1:]):.4f} s"
+        return "N/A"
+
+    lines.append(
+        f"| Avg step time (excl. JIT) | {_avg_step(by_prec.get('bf16', {}))} | "
+        f"{_avg_step(by_prec.get('fp16', {}))} |"
     )
     lines.append("")
 
@@ -568,8 +609,9 @@ def write_markdown_report(all_results: list, sysinfo: dict) -> str:
 # 9b. JSON report
 # ------------------------------------------------------------------------------
 
+
 def write_json_report(all_results: list, sysinfo: dict) -> str:
-    """Write cosmos_benchmark_results.json; return the file path."""
+    """Write ``cosmos_benchmark_results.json``; return the file path."""
     runs = []
     for r in all_results:
         step_times  = r.get("step_times_s", [])
@@ -635,7 +677,9 @@ def write_json_report(all_results: list, sysinfo: dict) -> str:
 # 10. MAIN ENTRY POINT
 # ==============================================================================
 
+
 def main() -> None:
+    """Run the full Cosmos 2.5 Predict 14B benchmark: BF16 first, then FP16."""
     print("=" * 72)
     print("  Cosmos 2.5 Predict 14B — AMD Instinct MI300X Benchmark")
     print("=" * 72)
@@ -670,17 +714,23 @@ def main() -> None:
     # ── Step 5: Print summary ─────────────────────────────────────────────────
     print("\n[5/5] Results Summary")
     print("-" * 72)
-    print(f"  {'Precision':<12} {'Inference (s)':<16} {'Throughput':<18} {'VRAM used'}")
-    print(f"  {'-'*10:<12} {'-'*13:<16} {'-'*16:<18} {'-'*10}")
+    print(f"  {'Precision':<12} {'Inference (s)':<16} {'Throughput':<18} "
+          f"{'Avg Step (s)':<14} {'VRAM used'}")
+    print(f"  {'-'*10:<12} {'-'*13:<16} {'-'*16:<18} "
+          f"{'-'*12:<14} {'-'*10}")
     for r in all_results:
-        prec  = r["precision"].upper()
+        prec = r["precision"].upper()
         if r.get("error"):
             print(f"  {prec:<12} FAILED — see cosmos_benchmark_results.md for details")
             continue
         inf_t = r.get("inference_time_s") or 0.0
         tput  = f"{NUM_INFERENCE_STEPS / inf_t:.3f} steps/s" if inf_t > 0 else "N/A"
         vram  = f"{r.get('vram_used_gb', 0.0):.2f} GB"
-        print(f"  {prec:<12} {inf_t:<16.3f} {tput:<18} {vram}")
+
+        st = r.get("step_times_s", [])
+        avg_step = f"{sum(st[1:]) / len(st[1:]):.4f}" if len(st) > 1 else "N/A"
+
+        print(f"  {prec:<12} {inf_t:<16.3f} {tput:<18} {avg_step:<14} {vram}")
     print("-" * 72)
     print("  Output reports:")
     print("    cosmos_benchmark_results.md")
