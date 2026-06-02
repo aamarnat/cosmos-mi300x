@@ -23,13 +23,13 @@ class _NoOpSafetyChecker:
         pass
 
     def forward(self, *args, **kwargs):
-        pass
+        return args[0] if args else None
 
     def check_text_safety(self, *args, **kwargs):
-        pass
+        return True
 
     def check_video_safety(self, *args, **kwargs):
-        pass
+        return True
 
 
 _fake_guardrail_module.CosmosSafetyChecker = _NoOpSafetyChecker
