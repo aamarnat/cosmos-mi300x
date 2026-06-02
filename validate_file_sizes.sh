@@ -1,5 +1,4 @@
 #!/bin/bash
-set -e
 FAILED=0
 COUNT=0
 for f in cosmos_benchmark_results.md cosmos_benchmark_results.json \
@@ -11,9 +10,13 @@ for f in cosmos_benchmark_results.md cosmos_benchmark_results.json \
     COUNT=$((COUNT + 1))
     if [ ! -s "$f" ]; then
         echo "FAIL: $f is missing or empty"
-        exit 1
+        FAILED=$((FAILED + 1))
     else
-        echo "OK: $f ($(du -h $f | cut -f1))"
+        echo "OK: $f ($(du -h "$f" | cut -f1))"
     fi
 done
+if [ "$FAILED" -ne 0 ]; then
+    echo "$FAILED/$COUNT files failed validation."
+    exit 1
+fi
 echo "All $COUNT/$COUNT files validated OK."
