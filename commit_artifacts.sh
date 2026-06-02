@@ -35,7 +35,8 @@ fi
 # ---------------------------------------------------------------------------
 # Step 4 — Stage all artifacts
 # ---------------------------------------------------------------------------
-git add Dockerfile.cosmos generate_input_image.py benchmark_cosmos.py run_cosmos.sh \
+git add commit_artifacts.sh validate_report.sh validate_artifacts.sh validate_json.sh \
+        Dockerfile.cosmos generate_input_image.py benchmark_cosmos.py run_cosmos.sh \
         input_image.png \
         cosmos_benchmark_results.md cosmos_benchmark_results.json \
         cosmos_output_bf16_5fps.mp4 cosmos_output_bf16_16fps.mp4 \
