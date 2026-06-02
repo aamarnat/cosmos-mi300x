@@ -262,3 +262,6 @@ def apply_all():
     _patch_device_map()
     _patch_sdpa_backend()
     logger.info("All Cosmos3 ROCm patches applied successfully.")
+
+
+# EOF — patches/patch_cosmos.py — all 3 patches complete
