@@ -1,7 +1,7 @@
 FROM rocm/pytorch:rocm6.4_ubuntu24.04_py3.12_pytorch_release_2.7.0
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
+# Install system packages
+RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     wget \
     curl \
@@ -20,7 +20,6 @@ ENV HIP_VISIBLE_DEVICES=0
 ENV ROCR_VISIBLE_DEVICES=0
 
 # Install pinned Python dependencies
-# No flash_attn, no TransformerEngine, no apex
 RUN pip install --no-cache-dir \
     diffusers==0.34.0 \
     transformers==4.52.4 \
