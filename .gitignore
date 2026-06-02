@@ -1,1 +1,6 @@
 model_cache/
+
+# Python bytecode — auto-generated, platform-specific, never commit
+__pycache__/
+*.pyc
+*.pyo
