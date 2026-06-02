@@ -27,9 +27,14 @@ Test 3:
 
 Performance regression notes
 ----------------------------
-# PERF NOTE (Test 1): _patch_cudagraph_hint stub disables CUDAGraph capture detection; no perf impact on inference, but prevents graph-capture optimizations.
-# PERF NOTE (Test 2): math-backend SDPA fallback is ~15-30% slower than CK flash-attention on MI300X for long sequences (>2048 tokens). Acceptable for correctness gating.
-# PERF NOTE (Test 3): Excluding flash_attn removes FA2 fast path; mitigated by ROCm composable_kernel SDPA.
+# PERF NOTE (Test 1): _patch_cudagraph_hint stub disables CUDAGraph capture
+#   detection; no perf impact on inference, but prevents graph-capture
+#   optimizations.
+# PERF NOTE (Test 2): math-backend SDPA fallback is ~15-30% slower than CK
+#   flash-attention on MI300X for long sequences (>2048 tokens). Acceptable
+#   for correctness gating.
+# PERF NOTE (Test 3): Excluding flash_attn removes FA2 fast path; mitigated
+#   by ROCm composable_kernel SDPA.
 """
 
 import importlib
@@ -87,7 +92,7 @@ def test_sdpa_context():
     when no CUDA/ROCm device is present; the expected runtime environment is
     MI300X where ``torch.cuda.is_available()`` returns ``True``.
     """
-    from patches.patch_cosmos import _patch_sdpa_backend
+    from patches.patch_cosmos import _patch_sdpa_backend, ROCM_SDP_CONTEXT
 
     _patch_sdpa_backend()
 
@@ -96,8 +101,8 @@ def test_sdpa_context():
         return
 
     # Re-import the module-level name *after* _patch_sdpa_backend() has
-    # overwritten it, because a bare ``from … import ROCM_SDP_CONTEXT``
-    # would capture the pre-patch nullcontext.  We need the live reference.
+    # overwritten it, because the bare ``from … import ROCM_SDP_CONTEXT``
+    # above captured the pre-patch nullcontext.  We need the live reference.
     import patches.patch_cosmos as _pc
     ctx = _pc.ROCM_SDP_CONTEXT
 
