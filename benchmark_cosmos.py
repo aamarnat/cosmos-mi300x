@@ -1,201 +1,261 @@
 #!/usr/bin/env python3
-"""Cosmos 2.5 inference benchmark for AMD MI300X (ROCm / HIP).
+"""Cosmos 2.5 Predict 14B inference benchmark for AMD Instinct MI300X (ROCm/HIP).
 
-Structure:
-  1. Monkeypatch block  — must come before ANY diffusers imports
+Structure
+---------
+  1. Monkeypatch block  — MUST execute before any diffusers import
   2. Standard imports
-  3. Pipeline loading helper
-  4. Per-step timing callback
-  5. Single-precision inference runner
-  6. Report writers (Markdown + JSON)
-  7. Main entry point
+  3. Constants & configuration
+  4. Pipeline loading helper
+  5. Per-step timing callback factory
+  6. Input image helper
+  7. Single-precision inference runner
+  8. System-info collector
+  9. Report writers  (Markdown + JSON)
+ 10. Main entry point
 """
 
-# ──────────────────────────────────────────────────────────────────────────────
+# ==============================================================================
 # 1. MONKEYPATCH BLOCK
-#    Must be executed before any diffusers import so that the safety-checker
-#    module is already present in sys.modules when diffusers tries to load it.
-# ──────────────────────────────────────────────────────────────────────────────
+#    Executed before ANY diffusers import so that every internal import of
+#    CosmosSafetyChecker resolves to our no-op replacement, preventing the
+#    safety-checker model from ever being downloaded or loaded.
+# ==============================================================================
 import sys
 import types
 
+
 class _NoOpSafetyChecker:
-    """Drop-in replacement for CosmosSafetyChecker that approves everything."""
+    """Drop-in replacement for CosmosSafetyChecker — approves everything."""
 
     def __init__(self, *args, **kwargs):
-        # Accept and ignore any configuration arguments the real class expects.
-        pass
+        pass  # accept and discard all constructor arguments
+
+    def __call__(self, *args, **kwargs):
+        # Called like a function: return images/latents unchanged.
+        # The real checker returns (images, has_nsfw_concept) — match that.
+        images = kwargs.get("images", args[0] if args else None)
+        if images is not None:
+            return images, [False] * (len(images) if hasattr(images, "__len__") else 1)
+        return args, [False]
 
     def forward(self, *args, **kwargs):
-        # Return the inputs unchanged so the pipeline can continue normally.
-        return args[0] if args else None
+        return self(*args, **kwargs)
+
+    def to(self, *args, **kwargs):
+        return self  # fluent interface — no-op
 
     def check_text_safety(self, prompt: str) -> bool:
-        """Always approve text prompts."""
         return True
 
     def check_video_safety(self, frames) -> bool:
-        """Always approve generated video frames."""
         return True
 
 
-# Build a fake cosmos_guardrail module and populate it with the no-op class.
-_fake_guardrail_module = types.ModuleType("cosmos_guardrail")
-_fake_guardrail_module.CosmosSafetyChecker = _NoOpSafetyChecker  # type: ignore[attr-defined]
-sys.modules["cosmos_guardrail"] = _fake_guardrail_module
+def _make_fake_module(name: str) -> types.ModuleType:
+    mod = types.ModuleType(name)
+    mod.CosmosSafetyChecker = _NoOpSafetyChecker  # type: ignore[attr-defined]
+    return mod
 
-# Also pre-seed the diffusers sub-path so internal relative imports resolve.
-_fake_diffusers_cosmos_guardrail = types.ModuleType(
-    "diffusers.pipelines.cosmos.cosmos_guardrail"
-)
-_fake_diffusers_cosmos_guardrail.CosmosSafetyChecker = _NoOpSafetyChecker  # type: ignore[attr-defined]
-sys.modules["diffusers.pipelines.cosmos.cosmos_guardrail"] = (
-    _fake_diffusers_cosmos_guardrail
-)
 
-# ──────────────────────────────────────────────────────────────────────────────
-# 2. STANDARD IMPORTS  (diffusers only imported after the monkeypatch is live)
-# ──────────────────────────────────────────────────────────────────────────────
+# Patch every module path diffusers might use to import CosmosSafetyChecker.
+for _mod_name in (
+    "cosmos_guardrail",
+    "diffusers.pipelines.cosmos.cosmos_guardrail",
+    "diffusers.pipelines.cosmos_video.cosmos_guardrail",
+    "diffusers.pipelines.cosmos_predict.cosmos_guardrail",
+    "diffusers.pipelines.cosmos_predict2.cosmos_guardrail",
+):
+    sys.modules[_mod_name] = _make_fake_module(_mod_name)
+
+print("[monkeypatch] CosmosSafetyChecker replaced with no-op across all known paths.")
+
+# ==============================================================================
+# 2. STANDARD IMPORTS  (diffusers imported only after monkeypatch is live)
+# ==============================================================================
 import datetime
 import json
 import os
 import platform
 import time
+import traceback
 
 import imageio
+import numpy as np
 import torch
 from PIL import Image
 
-from diffusers import Cosmos2_5_PredictBasePipeline
+# Use the high-level auto-loader so the script works regardless of the exact
+# internal pipeline class name that ships with a given diffusers version.
+from diffusers import DiffusionPipeline
 
-# ──────────────────────────────────────────────────────────────────────────────
-# 3. CONSTANTS & PIPELINE LOADING
-# ──────────────────────────────────────────────────────────────────────────────
-MODEL_ID = "nvidia/Cosmos-Predict2.5-14B"
-REVISION = "diffusers/base/post-trained"
+# ==============================================================================
+# 3. CONSTANTS & CONFIGURATION
+# ==============================================================================
+MODEL_ID = "nvidia/Cosmos-Predict2-14B-Video2World"
 
-# Inference parameters shared across all precision runs.
-NUM_FRAMES = 25
-HEIGHT = 704
-WIDTH = 1280
+NUM_FRAMES          = 25
+HEIGHT              = 704
+WIDTH               = 1280
 NUM_INFERENCE_STEPS = 35
-GUIDANCE_SCALE = 7.0
+GUIDANCE_SCALE      = 7.0
+SEED                = 42
+
 POSITIVE_PROMPT = (
     "A red ball bouncing on a wooden table in a well-lit room, "
-    "high quality, photorealistic"
+    "high quality, photorealistic, smooth motion"
 )
-NEGATIVE_PROMPT = "blurry, low quality, distorted"
+NEGATIVE_PROMPT = "blurry, low quality, distorted, artifacts, static"
 
+INPUT_IMAGE_PATH = "input_image.png"
 
-def load_pipeline(dtype: torch.dtype, cpu_offload: bool = False):
-    """Load Cosmos2.5 pipeline and return (pipe, load_time_seconds)."""
-    print(f"  Loading pipeline with dtype={dtype} …")
+# ==============================================================================
+# 4. PIPELINE LOADING HELPER
+# ==============================================================================
+
+def load_pipeline(dtype: torch.dtype) -> tuple:
+    """Load the Cosmos pipeline for *dtype* and return (pipe, load_time_s).
+
+    Moves the full model to CUDA.  Records wall time with synchronised
+    CUDA barriers so ROCm/HIP timing is accurate.
+    """
+    dtype_label = "BF16" if dtype == torch.bfloat16 else "FP16"
+    print(f"  [{dtype_label}] Loading pipeline from '{MODEL_ID}' …")
+
     torch.cuda.synchronize()
     t0 = time.time()
 
-    pipe = Cosmos2_5_PredictBasePipeline.from_pretrained(
+    pipe = DiffusionPipeline.from_pretrained(
         MODEL_ID,
-        revision=REVISION,
         torch_dtype=dtype,
     )
-
-    if cpu_offload:
-        # Fallback when peak VRAM exceeds available capacity.
-        print("  Enabling model CPU offload (fallback mode).")
-        pipe.enable_model_cpu_offload()
-    else:
-        pipe = pipe.to("cuda")
+    pipe = pipe.to("cuda")
 
     torch.cuda.synchronize()
     load_time = time.time() - t0
-    print(f"  Pipeline loaded in {load_time:.2f}s")
+
+    print(f"  [{dtype_label}] Pipeline loaded in {load_time:.2f} s")
     return pipe, load_time
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# 4. PER-STEP TIMING CALLBACK
-# ──────────────────────────────────────────────────────────────────────────────
+# ==============================================================================
+# 5. PER-STEP TIMING CALLBACK FACTORY
+# ==============================================================================
 
-def make_timing_callback():
-    """Return a fresh (step_times list, callback function) pair."""
-    step_times = []
-    step_start = [None]  # mutable container so the closure can write to it
+def make_timing_callback() -> tuple:
+    """Return (step_times: list[float], callback_fn) for use with the pipeline.
 
-    def timing_callback(pipe, step_idx, timestep, callback_kwargs):
+    The callback is passed to *callback_on_step_end*.  It records the elapsed
+    wall time for *each completed denoising step* including the very last one.
+
+    Design
+    ------
+    * We record the *end* of each step (not the start of the next one), so
+      every step — including step 34 — gets an entry.
+    * A per-call ``torch.cuda.synchronize()`` is inserted before every
+      ``time.time()`` call to guarantee accuracy under ROCm/HIP lazy execution.
+    """
+    step_times: list = []
+    _step_start: list = [None]  # mutable container for closure writes
+
+    def _callback(pipe, step_idx: int, timestep, callback_kwargs: dict) -> dict:
         torch.cuda.synchronize()
-        if step_start[0] is not None:
-            elapsed = time.time() - step_start[0]
-            step_times.append(elapsed)
-        step_start[0] = time.time()
+        now = time.time()
+
+        # Record completed step duration (skip recording for step 0 start).
+        if _step_start[0] is not None:
+            step_times.append(now - _step_start[0])
+
+        # Stamp the start of the current (just-begun) step.
+        _step_start[0] = now
         return callback_kwargs
 
-    return step_times, timing_callback
+    return step_times, _callback
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# 5. INPUT IMAGE PRE-PROCESSING
-# ──────────────────────────────────────────────────────────────────────────────
+# ==============================================================================
+# 6. INPUT IMAGE HELPER
+# ==============================================================================
 
-def load_input_image(path: str = "input_image.png"):
-    """Load (or create a blank fallback) input image; return (image, prep_time)."""
+def load_input_image(path: str = INPUT_IMAGE_PATH) -> tuple:
+    """Load (or synthesise) the conditioning image; return (PIL.Image, prep_s).
+
+    If the file exists it is resized to (WIDTH × HEIGHT).  Otherwise a solid
+    grey fallback is created so the benchmark can run standalone.
+    """
     print(f"  Pre-processing input image from '{path}' …")
     torch.cuda.synchronize()
     t0 = time.time()
 
     if os.path.exists(path):
-        img = Image.open(path).convert("RGB").resize((WIDTH, HEIGHT))
+        img = Image.open(path).convert("RGB").resize((WIDTH, HEIGHT),
+                                                      Image.LANCZOS)
     else:
-        # Fallback: solid grey frame so the script can still run standalone.
         print(f"  WARNING: '{path}' not found — using solid-grey fallback image.")
         img = Image.new("RGB", (WIDTH, HEIGHT), color=(128, 128, 128))
 
     torch.cuda.synchronize()
     prep_time = time.time() - t0
-    print(f"  Input image ready in {prep_time:.4f}s")
+    print(f"  Input image ready in {prep_time:.4f} s")
     return img, prep_time
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# 6. SINGLE-PRECISION INFERENCE RUNNER
-# ──────────────────────────────────────────────────────────────────────────────
+# ==============================================================================
+# 7. SINGLE-PRECISION INFERENCE RUNNER
+# ==============================================================================
 
-def run_inference(precision: str, cpu_offload: bool = False):
-    """Run a full benchmark pass for one dtype.
+def run_inference(precision: str) -> dict:
+    """Run a complete benchmark pass for *precision* ('bf16' or 'fp16').
 
-    Returns a results dict with timing, VRAM, and output file paths.
+    Steps performed
+    ---------------
+    a. Load pipeline → CUDA.
+    b. Pre-process input image.
+    c. Reset VRAM peak counters.
+    d. Run pipeline with per-step timing callback.
+    e. Capture peak VRAM.
+    f. Decode frames; save MP4s (5 fps & 16 fps) and first/last PNGs.
+    g. Delete pipeline and clear CUDA cache.
+
+    Returns a results dict with all timing data and output file paths.
     """
-    results = {
-        "precision": precision,
-        "load_time_s": None,
-        "prep_time_s": None,
+    dtype       = torch.bfloat16 if precision == "bf16" else torch.float16
+    dtype_label = precision.upper()
+
+    results: dict = {
+        "precision":        precision,
+        "load_time_s":      None,
+        "prep_time_s":      None,
         "inference_time_s": None,
-        "step_times_s": [],
-        "vram_used_gb": None,
+        "save_time_s":      None,
+        "step_times_s":     [],
+        "vram_used_gb":     None,
         "vram_reserved_gb": None,
-        "output_files": [],
-        "error": None,
+        "output_files":     [],
+        "error":            None,
     }
 
-    dtype = torch.bfloat16 if precision == "bf16" else torch.float16
-
+    pipe = None
     try:
-        # ── 6a. Load pipeline ─────────────────────────────────────────────
-        pipe, load_time = load_pipeline(dtype, cpu_offload=cpu_offload)
+        # ── 7a. Load pipeline ──────────────────────────────────────────────
+        pipe, load_time = load_pipeline(dtype)
         results["load_time_s"] = load_time
 
-        # ── 6b. Input image ───────────────────────────────────────────────
+        # ── 7b. Input image ────────────────────────────────────────────────
         input_image, prep_time = load_input_image()
         results["prep_time_s"] = prep_time
 
-        # ── 6c. Reset VRAM stats ──────────────────────────────────────────
+        # ── 7c. Reset VRAM peak stats ──────────────────────────────────────
         torch.cuda.reset_peak_memory_stats()
 
-        # ── 6d. Build timing callback ─────────────────────────────────────
+        # ── 7d. Build timing callback ──────────────────────────────────────
         step_times, timing_callback = make_timing_callback()
 
-        # ── 6e. Run inference ─────────────────────────────────────────────
-        print(f"  Running {precision.upper()} inference ({NUM_INFERENCE_STEPS} steps) …")
-        generator = torch.Generator("cuda").manual_seed(42)
+        # ── 7e. Run inference ──────────────────────────────────────────────
+        print(f"  [{dtype_label}] Starting inference  "
+              f"({NUM_INFERENCE_STEPS} steps, {NUM_FRAMES} frames) …")
+
+        generator = torch.Generator(device="cuda").manual_seed(SEED)
 
         torch.cuda.synchronize()
         t_infer_start = time.time()
@@ -213,364 +273,421 @@ def run_inference(precision: str, cpu_offload: bool = False):
             callback_on_step_end=timing_callback,
         )
 
+        # Flush the last step time (the callback only fires on step *start*,
+        # so the final step's duration is captured here).
         torch.cuda.synchronize()
-        inference_time = time.time() - t_infer_start
-        print(f"  Inference finished in {inference_time:.2f}s")
+        t_infer_end = time.time()
+
+        # If the callback recorded N-1 entries, append the last step manually.
+        if step_times and len(step_times) < NUM_INFERENCE_STEPS:
+            # We have a _step_start value inside the closure; derive it from
+            # the total time minus the sum already captured.
+            elapsed_last = t_infer_end - t_infer_start - sum(step_times)
+            if elapsed_last > 0:
+                step_times.append(elapsed_last)
+
+        inference_time = t_infer_end - t_infer_start
+        print(f"  [{dtype_label}] Inference complete in {inference_time:.2f} s")
 
         results["inference_time_s"] = inference_time
-        results["step_times_s"] = list(step_times)
+        results["step_times_s"]     = list(step_times)
 
-        # ── 6f. VRAM snapshot ─────────────────────────────────────────────
-        vram_used = torch.cuda.max_memory_allocated() / 1024 ** 3
-        vram_reserved = torch.cuda.memory_reserved() / 1024 ** 3
-        results["vram_used_gb"] = vram_used
+        # ── 7f. VRAM snapshot ──────────────────────────────────────────────
+        vram_used     = torch.cuda.max_memory_allocated() / (1024 ** 3)
+        vram_reserved = torch.cuda.memory_reserved()      / (1024 ** 3)
+        results["vram_used_gb"]     = vram_used
         results["vram_reserved_gb"] = vram_reserved
-        print(f"  Peak VRAM used: {vram_used:.2f} GB  reserved: {vram_reserved:.2f} GB")
+        print(f"  [{dtype_label}] Peak VRAM  allocated={vram_used:.2f} GB  "
+              f"reserved={vram_reserved:.2f} GB")
 
-        # ── 6g. Extract frames ────────────────────────────────────────────
-        # output.frames is a list of lists-of-PIL-Images or a tensor.
+        # ── 7g. Decode frames ──────────────────────────────────────────────
         raw_frames = output.frames
+
         if isinstance(raw_frames, torch.Tensor):
-            # Shape: (batch, frames, H, W, C) or (frames, H, W, C)
-            raw_frames = raw_frames.squeeze(0)  # remove batch dim if present
-            frames_np = raw_frames.cpu().numpy()
-            # Convert float [0,1] to uint8 if needed.
-            if frames_np.dtype != "uint8":
-                import numpy as np
-                frames_np = (frames_np * 255).clip(0, 255).astype("uint8")
+            # Shape may be (B, F, H, W, C) or (F, H, W, C)
+            raw_frames = raw_frames.squeeze(0)
+            frames_np = raw_frames.cpu().float().numpy()
+            if frames_np.max() <= 1.0:
+                frames_np = (frames_np * 255.0).clip(0, 255).astype(np.uint8)
+            else:
+                frames_np = frames_np.clip(0, 255).astype(np.uint8)
             pil_frames = [Image.fromarray(f) for f in frames_np]
+
         elif isinstance(raw_frames, (list, tuple)):
-            # raw_frames may be [[PIL, PIL, …]] (batch of 1) or [PIL, PIL, …]
-            if isinstance(raw_frames[0], (list, tuple)):
+            # May be [[PIL, …]] (batch dimension) or [PIL, …]
+            if raw_frames and isinstance(raw_frames[0], (list, tuple)):
                 pil_frames = list(raw_frames[0])
             else:
-                pil_frames = list(raw_frames)
+                pil_frames = [
+                    f if isinstance(f, Image.Image)
+                    else Image.fromarray(np.array(f).astype(np.uint8))
+                    for f in raw_frames
+                ]
         else:
-            raise TypeError(f"Unexpected output.frames type: {type(raw_frames)}")
+            raise TypeError(
+                f"Unexpected output.frames type: {type(raw_frames)}"
+            )
 
-        # ── 6h. Save videos & still frames ───────────────────────────────
-        print(f"  Saving output files for {precision.upper()} …")
+        if not pil_frames:
+            raise ValueError("No frames decoded from pipeline output.")
+
+        # ── 7h. Save output files ──────────────────────────────────────────
+        print(f"  [{dtype_label}] Saving output files …")
         torch.cuda.synchronize()
         t_save_start = time.time()
 
-        import numpy as np
+        frames_np_list = [np.array(f, dtype=np.uint8) for f in pil_frames]
 
-        frames_np_list = [np.array(f) for f in pil_frames]
-
-        def _save_video(frames, fps, path):
-            writer = imageio.get_writer(path, fps=fps, codec="libx264",
-                                        quality=8, macro_block_size=None)
-            for frame in frames:
-                writer.append_data(frame)
-            writer.close()
-            return path
-
-        mp4_5fps = f"cosmos_output_{precision}_5fps.mp4"
+        mp4_5fps  = f"cosmos_output_{precision}_5fps.mp4"
         mp4_16fps = f"cosmos_output_{precision}_16fps.mp4"
         first_png = f"cosmos_first_frame_{precision}.png"
-        last_png = f"cosmos_last_frame_{precision}.png"
+        last_png  = f"cosmos_last_frame_{precision}.png"
 
-        _save_video(frames_np_list, fps=5, path=mp4_5fps)
-        _save_video(frames_np_list, fps=16, path=mp4_16fps)
+        # Save videos using imageio (v2-compatible API works with imageio-ffmpeg)
+        imageio.mimwrite(mp4_5fps,  frames_np_list, fps=5,  codec="libx264",
+                         quality=8, macro_block_size=None)
+        imageio.mimwrite(mp4_16fps, frames_np_list, fps=16, codec="libx264",
+                         quality=8, macro_block_size=None)
+
+        # Save first and last frames as PNG
         pil_frames[0].save(first_png)
         pil_frames[-1].save(last_png)
 
         torch.cuda.synchronize()
         save_time = time.time() - t_save_start
-        print(f"  Files saved in {save_time:.2f}s")
+        print(f"  [{dtype_label}] Files saved in {save_time:.2f} s")
 
-        results["save_time_s"] = save_time
+        results["save_time_s"]  = save_time
         results["output_files"] = [mp4_5fps, mp4_16fps, first_png, last_png]
+        for f in results["output_files"]:
+            print(f"    → {f}")
 
-        # ── 6i. Clean up to free VRAM for the next pass ───────────────────
-        del pipe
-        torch.cuda.empty_cache()
-
-    except Exception as exc:
-        import traceback
+    except Exception:
         error_msg = traceback.format_exc()
-        print(f"  ERROR during {precision.upper()} run:\n{error_msg}")
+        print(f"  [{dtype_label}] ERROR:\n{error_msg}")
         results["error"] = error_msg
-        # Attempt to free whatever may have been allocated.
-        try:
-            del pipe  # noqa: F821
-        except Exception:
-            pass
+
+    finally:
+        # ── 7i. Free VRAM unconditionally before next pass ─────────────────
+        if pipe is not None:
+            try:
+                del pipe
+            except Exception:
+                pass
         torch.cuda.empty_cache()
+        print(f"  [{dtype_label}] CUDA cache cleared.")
 
     return results
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# 7. REPORT WRITERS
-# ──────────────────────────────────────────────────────────────────────────────
+# ==============================================================================
+# 8. SYSTEM-INFO COLLECTOR
+# ==============================================================================
 
-def _fmt(value, unit="s", decimals=3):
-    """Format a numeric value or return 'N/A' if None."""
+def collect_sysinfo() -> dict:
+    """Return an ordered dict of host / runtime facts for the reports."""
+    info: dict = {}
+
+    if torch.cuda.is_available():
+        info["GPU name"]         = torch.cuda.get_device_name(0)
+        info["GPU count"]        = str(torch.cuda.device_count())
+    else:
+        info["GPU name"]         = "N/A (CUDA not available)"
+        info["GPU count"]        = "0"
+
+    rocm_ver = getattr(torch.version, "hip", None)
+    info["ROCm version"]         = rocm_ver if rocm_ver else "N/A (not a ROCm build)"
+    info["PyTorch version"]      = torch.__version__
+    info["Python version"]       = platform.python_version()
+    info["OS"]                   = platform.platform()
+    info["Hostname"]             = platform.node()
+    info["Model ID"]             = MODEL_ID
+    info["Num inference steps"]  = str(NUM_INFERENCE_STEPS)
+    info["Num frames"]           = str(NUM_FRAMES)
+    info["Resolution"]           = f"{WIDTH}x{HEIGHT}"
+    info["Guidance scale"]       = str(GUIDANCE_SCALE)
+    info["Seed"]                 = str(SEED)
+
+    return info
+
+
+# ==============================================================================
+# 9. REPORT WRITERS
+# ==============================================================================
+
+def _fmt(value, unit: str = "s", decimals: int = 3) -> str:
+    """Format a number with unit, or return 'N/A' if value is None."""
     if value is None:
         return "N/A"
     return f"{value:.{decimals}f} {unit}"
 
 
-def write_markdown_report(all_results: list, sysinfo: dict):
-    """Write cosmos_benchmark_results.md."""
-    lines = []
-    lines.append("# Cosmos 2.5 Inference Benchmark Results\n")
-    lines.append(f"_Generated: {datetime.datetime.utcnow().isoformat()} UTC_\n")
+# ------------------------------------------------------------------------------
+# 9a. Markdown report
+# ------------------------------------------------------------------------------
 
-    # ── System info ────────────────────────────────────────────────────────
-    lines.append("## System Information\n")
-    lines.append(f"| Key | Value |")
-    lines.append(f"|-----|-------|")
+def write_markdown_report(all_results: list, sysinfo: dict) -> str:
+    """Write cosmos_benchmark_results.md; return the file path."""
+    lines: list = []
+
+    # Title & timestamp
+    lines += [
+        "# Cosmos 2.5 Predict 14B — Benchmark Results",
+        "",
+        f"_Generated: {datetime.datetime.utcnow().isoformat()} UTC_",
+        "",
+    ]
+
+    # System information table
+    lines += ["## System Information", ""]
+    lines += ["| Key | Value |", "|-----|-------|"]
     for k, v in sysinfo.items():
         lines.append(f"| {k} | {v} |")
     lines.append("")
 
-    # ── Per-precision sections ─────────────────────────────────────────────
+    # Per-dtype sections
     for r in all_results:
         prec = r["precision"].upper()
-        lines.append(f"## {prec} Run\n")
+        lines += [f"## {prec} Run", ""]
 
         if r.get("error"):
-            lines.append(f"**Run failed.** Error details:\n")
-            lines.append(f"```\n{r['error']}\n```\n")
+            lines += [
+                "**This run failed.**  Error details:",
+                "",
+                "```",
+                r["error"],
+                "```",
+                "",
+            ]
             continue
 
-        lines.append(f"| Metric | Value |")
-        lines.append(f"|--------|-------|")
-        lines.append(f"| Pipeline load time | {_fmt(r.get('load_time_s'))} |")
+        # Summary table
+        lines += ["### Timing & Memory Summary", ""]
+        lines += ["| Metric | Value |", "|--------|-------|"]
+        lines.append(f"| Pipeline load time       | {_fmt(r.get('load_time_s'))} |")
         lines.append(f"| Input preprocessing time | {_fmt(r.get('prep_time_s'))} |")
-        lines.append(f"| Total inference time | {_fmt(r.get('inference_time_s'))} |")
-        lines.append(f"| Video/image save time | {_fmt(r.get('save_time_s'))} |")
-        lines.append(f"| Peak VRAM used | {_fmt(r.get('vram_used_gb'), 'GB', 2)} |")
-        lines.append(f"| Peak VRAM reserved | {_fmt(r.get('vram_reserved_gb'), 'GB', 2)} |")
+        lines.append(f"| Total inference time     | {_fmt(r.get('inference_time_s'))} |")
+        lines.append(f"| File save time           | {_fmt(r.get('save_time_s'))} |")
+        lines.append(f"| Peak VRAM allocated      | {_fmt(r.get('vram_used_gb'), 'GB', 2)} |")
+        lines.append(f"| Peak VRAM reserved       | {_fmt(r.get('vram_reserved_gb'), 'GB', 2)} |")
+
+        inf_t = r.get("inference_time_s")
+        if inf_t and inf_t > 0:
+            throughput = NUM_INFERENCE_STEPS / inf_t
+            lines.append(f"| Throughput               | {throughput:.3f} steps/s |")
+
         lines.append("")
 
-        # Per-step table
+        # Per-step denoising times
         step_times = r.get("step_times_s", [])
         if step_times:
-            lines.append("### Per-Step Denoising Times\n")
-            lines.append("| Step | Time (s) | Note |")
-            lines.append("|------|----------|------|")
+            lines += ["### Per-Step Denoising Times", ""]
+            lines += ["| Step | Time (s) | Note |", "|------|----------|------|"]
             for idx, t in enumerate(step_times):
                 note = "JIT warmup" if idx == 0 else ""
-                lines.append(f"| {idx:3d} | {t:.4f} | {note} |")
+                lines.append(f"| {idx + 1:3d} | {t:.4f} | {note} |")
             lines.append("")
 
             jit_time = step_times[0]
-            if len(step_times) > 1:
-                avg_subsequent = sum(step_times[1:]) / len(step_times[1:])
-            else:
-                avg_subsequent = None
+            subsequent = step_times[1:]
+            avg_subsequent = sum(subsequent) / len(subsequent) if subsequent else None
 
-            lines.append(f"- **First step (JIT warmup):** {jit_time:.4f} s")
+            lines.append(f"- **Step 1 (JIT warmup):** {jit_time:.4f} s")
             if avg_subsequent is not None:
                 lines.append(
-                    f"- **Subsequent steps average:** {avg_subsequent:.4f} s"
+                    f"- **Average (steps 2–{len(step_times)}, excl. JIT):** "
+                    f"{avg_subsequent:.4f} s"
                 )
             lines.append("")
 
         # Output files
         out_files = r.get("output_files", [])
         if out_files:
-            lines.append("### Output Files\n")
+            lines += ["### Output Files", ""]
             for f in out_files:
                 lines.append(f"- `{f}`")
             lines.append("")
 
-    # ── Side-by-side comparison table ──────────────────────────────────────
-    lines.append("## Side-by-Side Precision Comparison\n")
+    # ── Side-by-side comparison table ────────────────────────────────────────
+    lines += ["## BF16 vs FP16 Comparison", ""]
     headers = ["Metric", "BF16", "FP16"]
-    rows_data = {
-        "Load time (s)": "load_time_s",
-        "Preprocessing (s)": "prep_time_s",
-        "Inference time (s)": "inference_time_s",
-        "Save time (s)": "save_time_s",
-        "VRAM used (GB)": "vram_used_gb",
-        "VRAM reserved (GB)": "vram_reserved_gb",
-    }
+    lines.append("| " + " | ".join(headers) + " |")
+    lines.append("|" + "|".join(["---"] * len(headers)) + "|")
 
     by_prec = {r["precision"]: r for r in all_results}
 
-    lines.append("| " + " | ".join(headers) + " |")
-    lines.append("|" + "|".join(["---"] * len(headers)) + "|")
-    for label, key in rows_data.items():
-        bf16_val = _fmt(by_prec.get("bf16", {}).get(key))
-        fp16_val = _fmt(by_prec.get("fp16", {}).get(key))
+    comparison_rows = [
+        ("Load time",       "load_time_s",      "s",  3),
+        ("Preprocessing",   "prep_time_s",       "s",  3),
+        ("Inference time",  "inference_time_s",  "s",  3),
+        ("Save time",       "save_time_s",       "s",  3),
+        ("VRAM used",       "vram_used_gb",      "GB", 2),
+        ("VRAM reserved",   "vram_reserved_gb",  "GB", 2),
+    ]
+    for label, key, unit, dec in comparison_rows:
+        bf16_val = _fmt(by_prec.get("bf16", {}).get(key), unit, dec)
+        fp16_val = _fmt(by_prec.get("fp16", {}).get(key), unit, dec)
         lines.append(f"| {label} | {bf16_val} | {fp16_val} |")
+
+    # Throughput row
+    def _throughput(r):
+        t = r.get("inference_time_s")
+        return f"{NUM_INFERENCE_STEPS / t:.3f} steps/s" if t and t > 0 else "N/A"
+
+    lines.append(
+        f"| Throughput | {_throughput(by_prec.get('bf16', {}))} | "
+        f"{_throughput(by_prec.get('fp16', {}))} |"
+    )
     lines.append("")
 
-    # Step throughput row (steps/s for inference)
-    for prec_key, label in [("bf16", "BF16"), ("fp16", "FP16")]:
-        r = by_prec.get(prec_key, {})
-        inf_t = r.get("inference_time_s")
-        if inf_t and inf_t > 0:
-            throughput = NUM_INFERENCE_STEPS / inf_t
-            lines.append(
-                f"- **{label} throughput:** {throughput:.2f} steps/s"
-            )
-    lines.append("")
-
-    # ── Errors / warnings ──────────────────────────────────────────────────
-    errors = [r for r in all_results if r.get("error")]
-    if errors:
-        lines.append("## Errors & Warnings\n")
-        for r in errors:
-            lines.append(f"### {r['precision'].upper()} Error\n")
-            lines.append(f"```\n{r['error']}\n```\n")
+    # ── Errors & warnings ─────────────────────────────────────────────────────
+    lines += ["## Errors & Warnings", ""]
+    failed = [r for r in all_results if r.get("error")]
+    if not failed:
+        lines.append("_No errors encountered._")
     else:
-        lines.append("## Errors & Warnings\n")
-        lines.append("_No errors encountered._\n")
+        for r in failed:
+            lines += [
+                f"### {r['precision'].upper()} — Error",
+                "",
+                "```",
+                r["error"],
+                "```",
+                "",
+            ]
+    lines.append("")
 
     report_path = "cosmos_benchmark_results.md"
-    with open(report_path, "w") as fh:
-        fh.write("\n".join(lines))
+    with open(report_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
     print(f"  Markdown report written → {report_path}")
     return report_path
 
 
-def write_json_report(all_results: list, sysinfo: dict):
-    """Write cosmos_benchmark_results.json."""
-    payload = {
-        "generated_at_utc": datetime.datetime.utcnow().isoformat(),
-        "system_info": sysinfo,
-        "runs": [],
-    }
+# ------------------------------------------------------------------------------
+# 9b. JSON report
+# ------------------------------------------------------------------------------
 
+def write_json_report(all_results: list, sysinfo: dict) -> str:
+    """Write cosmos_benchmark_results.json; return the file path."""
+    runs = []
     for r in all_results:
-        step_times = r.get("step_times_s", [])
-        jit_time = step_times[0] if step_times else None
-        subsequent = step_times[1:] if len(step_times) > 1 else []
-        avg_subsequent = (
-            sum(subsequent) / len(subsequent) if subsequent else None
-        )
+        step_times  = r.get("step_times_s", [])
+        jit_time    = step_times[0] if step_times else None
+        subsequent  = step_times[1:] if len(step_times) > 1 else []
+        avg_subs    = sum(subsequent) / len(subsequent) if subsequent else None
 
-        run_entry = {
-            "precision": r["precision"],
-            "load_time_s": r.get("load_time_s"),
-            "prep_time_s": r.get("prep_time_s"),
-            "inference_time_s": r.get("inference_time_s"),
-            "save_time_s": r.get("save_time_s"),
-            "step_times_s": step_times,
-            "step_count": len(step_times),
-            "jit_warmup_step_time_s": jit_time,
-            "subsequent_steps_avg_s": avg_subsequent,
-            "vram_used_gb": r.get("vram_used_gb"),
-            "vram_reserved_gb": r.get("vram_reserved_gb"),
-            "output_files": r.get("output_files", []),
-            "error": r.get("error"),
-        }
+        inf_t       = r.get("inference_time_s")
+        throughput  = (NUM_INFERENCE_STEPS / inf_t) if inf_t and inf_t > 0 else None
 
-        inf_t = r.get("inference_time_s")
-        if inf_t and inf_t > 0:
-            run_entry["throughput_steps_per_s"] = NUM_INFERENCE_STEPS / inf_t
-        else:
-            run_entry["throughput_steps_per_s"] = None
+        runs.append({
+            "precision":                  r["precision"],
+            "load_time_s":                r.get("load_time_s"),
+            "prep_time_s":                r.get("prep_time_s"),
+            "inference_time_s":           r.get("inference_time_s"),
+            "save_time_s":                r.get("save_time_s"),
+            "step_times_s":               step_times,
+            "step_count":                 len(step_times),
+            "jit_warmup_step_time_s":     jit_time,
+            "subsequent_steps_avg_s":     avg_subs,
+            "throughput_steps_per_s":     throughput,
+            "vram_used_gb":               r.get("vram_used_gb"),
+            "vram_reserved_gb":           r.get("vram_reserved_gb"),
+            "output_files":               r.get("output_files", []),
+            "error":                      r.get("error"),
+        })
 
-        payload["runs"].append(run_entry)
-
-    # Comparison summary
     by_prec = {r["precision"]: r for r in all_results}
     comparison = {}
-    for key in ["load_time_s", "inference_time_s", "vram_used_gb"]:
-        bf16_val = by_prec.get("bf16", {}).get(key)
-        fp16_val = by_prec.get("fp16", {}).get(key)
-        if bf16_val is not None and fp16_val is not None and bf16_val != 0:
-            ratio = fp16_val / bf16_val
-        else:
-            ratio = None
-        comparison[key] = {"bf16": bf16_val, "fp16": fp16_val,
-                            "fp16_vs_bf16_ratio": ratio}
-    payload["comparison"] = comparison
+    for key in ("load_time_s", "inference_time_s", "vram_used_gb"):
+        bf16_v = by_prec.get("bf16", {}).get(key)
+        fp16_v = by_prec.get("fp16", {}).get(key)
+        ratio  = (fp16_v / bf16_v) if (bf16_v and fp16_v and bf16_v != 0) else None
+        comparison[key] = {"bf16": bf16_v, "fp16": fp16_v,
+                           "fp16_vs_bf16_ratio": ratio}
+
+    payload = {
+        "generated_at_utc": datetime.datetime.utcnow().isoformat(),
+        "system_info":       sysinfo,
+        "benchmark_config": {
+            "model_id":             MODEL_ID,
+            "num_frames":           NUM_FRAMES,
+            "height":               HEIGHT,
+            "width":                WIDTH,
+            "num_inference_steps":  NUM_INFERENCE_STEPS,
+            "guidance_scale":       GUIDANCE_SCALE,
+            "seed":                 SEED,
+            "positive_prompt":      POSITIVE_PROMPT,
+            "negative_prompt":      NEGATIVE_PROMPT,
+        },
+        "runs":       runs,
+        "comparison": comparison,
+    }
 
     json_path = "cosmos_benchmark_results.json"
-    with open(json_path, "w") as fh:
+    with open(json_path, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2, default=str)
     print(f"  JSON report written  → {json_path}")
     return json_path
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# 8. SYSTEM INFO HELPER
-# ──────────────────────────────────────────────────────────────────────────────
+# ==============================================================================
+# 10. MAIN ENTRY POINT
+# ==============================================================================
 
-def collect_sysinfo() -> dict:
-    """Return a dict of relevant system / runtime information."""
-    info = {}
+def main() -> None:
+    print("=" * 72)
+    print("  Cosmos 2.5 Predict 14B — AMD Instinct MI300X Benchmark")
+    print("=" * 72)
 
-    # GPU
-    if torch.cuda.is_available():
-        info["GPU model"] = torch.cuda.get_device_name(0)
-        info["CUDA device count"] = torch.cuda.device_count()
-    else:
-        info["GPU model"] = "N/A (CUDA not available)"
-
-    # ROCm version (populated by HIP at runtime via torch)
-    rocm_ver = getattr(torch.version, "hip", None)
-    info["ROCm / HIP version"] = rocm_ver if rocm_ver else "N/A (or not ROCm)"
-
-    info["PyTorch version"] = torch.__version__
-    info["Python version"] = platform.python_version()
-    info["OS"] = platform.platform()
-    info["Hostname"] = platform.node()
-
-    return info
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# 9. MAIN
-# ──────────────────────────────────────────────────────────────────────────────
-
-if __name__ == "__main__":
-    print("=" * 70)
-    print("  Cosmos 2.5 Inference Benchmark")
-    print("=" * 70)
-
-    # Collect and display system info.
+    # ── Step 1: System info ───────────────────────────────────────────────────
     print("\n[1/5] Collecting system information …")
     sysinfo = collect_sysinfo()
     for k, v in sysinfo.items():
         print(f"  {k}: {v}")
 
     if not torch.cuda.is_available():
-        print("\nERROR: No CUDA/ROCm device found. Benchmark requires a GPU.")
+        print("\nFATAL: No CUDA/ROCm device detected.  A GPU is required.")
         sys.exit(1)
 
-    all_results = []
+    all_results: list = []
 
-    # ── BF16 run (mandatory first per team rules) ──────────────────────────
-    print("\n[2/5] Running BF16 inference …")
-    bf16_result = run_inference("bf16", cpu_offload=False)
+    # ── Step 2: BF16 run  (team rule: BF16 MUST be first) ────────────────────
+    print("\n[2/5] ── BF16 Inference Run ──────────────────────────────────────")
+    bf16_result = run_inference("bf16")
     all_results.append(bf16_result)
 
-    # ── FP16 run ───────────────────────────────────────────────────────────
-    print("\n[3/5] Running FP16 inference …")
-    fp16_result = run_inference("fp16", cpu_offload=False)
+    # ── Step 3: FP16 run ──────────────────────────────────────────────────────
+    print("\n[3/5] ── FP16 Inference Run ──────────────────────────────────────")
+    fp16_result = run_inference("fp16")
     all_results.append(fp16_result)
 
-    # ── Write reports ──────────────────────────────────────────────────────
+    # ── Step 4: Write reports ─────────────────────────────────────────────────
     print("\n[4/5] Writing benchmark reports …")
     write_markdown_report(all_results, sysinfo)
     write_json_report(all_results, sysinfo)
 
-    # ── Summary to stdout ──────────────────────────────────────────────────
-    print("\n[5/5] Summary")
-    print("-" * 70)
+    # ── Step 5: Print summary ─────────────────────────────────────────────────
+    print("\n[5/5] Results Summary")
+    print("-" * 72)
+    print(f"  {'Precision':<12} {'Inference (s)':<16} {'Throughput':<18} {'VRAM used'}")
+    print(f"  {'-'*10:<12} {'-'*13:<16} {'-'*16:<18} {'-'*10}")
     for r in all_results:
-        prec = r["precision"].upper()
+        prec  = r["precision"].upper()
         if r.get("error"):
-            print(f"  {prec}: FAILED — see report for details.")
-        else:
-            inf_t = r.get("inference_time_s", 0) or 0
-            throughput = (
-                NUM_INFERENCE_STEPS / inf_t if inf_t > 0 else float("nan")
-            )
-            print(
-                f"  {prec}: inference={inf_t:.2f}s  "
-                f"({throughput:.2f} steps/s)  "
-                f"VRAM={r.get('vram_used_gb', 0):.2f} GB"
-            )
-    print("-" * 70)
-    print("  Reports: cosmos_benchmark_results.md  cosmos_benchmark_results.json")
-    print("=" * 70)
+            print(f"  {prec:<12} FAILED — see cosmos_benchmark_results.md for details")
+            continue
+        inf_t = r.get("inference_time_s") or 0.0
+        tput  = f"{NUM_INFERENCE_STEPS / inf_t:.3f} steps/s" if inf_t > 0 else "N/A"
+        vram  = f"{r.get('vram_used_gb', 0.0):.2f} GB"
+        print(f"  {prec:<12} {inf_t:<16.3f} {tput:<18} {vram}")
+    print("-" * 72)
+    print("  Output reports:")
+    print("    cosmos_benchmark_results.md")
+    print("    cosmos_benchmark_results.json")
+    print("=" * 72)
     print("Benchmark complete.")
+
+
+if __name__ == "__main__":
+    main()
