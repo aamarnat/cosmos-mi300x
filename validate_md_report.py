@@ -10,7 +10,7 @@ REPORT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 
 def fail(msg: str) -> None:
-    print(f"FAIL: {msg}")
+    print(f"FAIL: {msg}", file=sys.stderr)
     sys.exit(1)
 
 
