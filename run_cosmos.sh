@@ -26,3 +26,31 @@ docker run --rm \
   cosmos-rocm python benchmark_cosmos.py
 
 echo "Benchmark complete!"
+
+# Step 4: Commit all benchmark artifacts
+echo "Committing benchmark artifacts..."
+git add \
+  cosmos_benchmark_results.md cosmos_benchmark_results.json \
+  cosmos_output_bf16_5fps.mp4 cosmos_output_bf16_16fps.mp4 \
+  cosmos_output_fp16_5fps.mp4 cosmos_output_fp16_16fps.mp4 \
+  cosmos_frame_bf16_first.png cosmos_frame_bf16_last.png \
+  cosmos_frame_fp16_first.png cosmos_frame_fp16_last.png \
+  input_frame.png
+git commit -m "Add Cosmos 2.5 benchmark artifacts"
+
+# Step 5: Final summary (informational, no pass/fail gating)
+echo '=== Git Commit ==='
+git log --oneline -1
+
+echo ''
+echo '=== Artifact Listing ==='
+ls -lh cosmos_benchmark_results.md cosmos_benchmark_results.json \
+      cosmos_output_bf16_5fps.mp4 cosmos_output_bf16_16fps.mp4 \
+      cosmos_output_fp16_5fps.mp4 cosmos_output_fp16_16fps.mp4 \
+      cosmos_frame_bf16_first.png cosmos_frame_bf16_last.png \
+      cosmos_frame_fp16_first.png cosmos_frame_fp16_last.png \
+      input_frame.png
+
+echo ''
+echo '=== Report Preview (first 50 lines) ==='
+head -50 cosmos_benchmark_results.md
