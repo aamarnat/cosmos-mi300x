@@ -7,7 +7,7 @@ class NoOpSafetyChecker:
     def __init__(self, *a, **kw): pass
     def forward(self, *a, **kw): return None
     def check_text_safety(self, *a, **kw): return True
-    def check_video_safety(self, *a, **kw): return True
+    def check_video_safety(self, video, *a, **kw): return video
     def __call__(self, *a, **kw): return None
     def to(self, *a, **kw): return self
     def eval(self): return self
