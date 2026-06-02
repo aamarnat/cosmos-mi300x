@@ -6,7 +6,7 @@ ENV HSA_OVERRIDE_GFX_VERSION=9.4.2
 WORKDIR /workspace
 
 RUN pip install --no-cache-dir \
-    'diffusers>=0.37.0' \
+    'diffusers==0.37.1' \
     'transformers>=4.48.0' \
     accelerate \
     safetensors \

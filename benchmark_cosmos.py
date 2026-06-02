@@ -1,9 +1,7 @@
 # ============================================================
 # Section 1: Monkeypatching (MUST be before any diffusers import)
 # ============================================================
-import types, sys
-
-fake_module = types.ModuleType("cosmos_guardrail")
+import types, sys, importlib.machinery
 
 class NoOpSafetyChecker:
     def __init__(self, *a, **kw): pass
@@ -11,13 +9,63 @@ class NoOpSafetyChecker:
     def check_text_safety(self, *a, **kw): return True
     def check_video_safety(self, *a, **kw): return True
     def __call__(self, *a, **kw): return None
+    def to(self, *a, **kw): return self
+    def eval(self): return self
+    def train(self, mode=True): return self
+    def parameters(self): return iter([])
+    def state_dict(self): return {}
+    def load_state_dict(self, *a, **kw): return None
 
-fake_module.CosmosSafetyChecker = NoOpSafetyChecker
-sys.modules["cosmos_guardrail"] = fake_module
-sys.modules["cosmos_guardrail.cosmos_guardrail"] = fake_module
+def _make_fake_module(name):
+    mod = types.ModuleType(name)
+    # Give it a valid __spec__ so importlib.util.find_spec() does not raise
+    # ValueError("...__spec__ is None") when diffusers probes availability.
+    mod.__spec__ = importlib.machinery.ModuleSpec(name, loader=None)
+    mod.__version__ = "0.0.0"
+    mod.CosmosSafetyChecker = NoOpSafetyChecker
+    return mod
 
-import diffusers.pipelines.cosmos.cosmos_guardrail as cgg
-cgg.CosmosSafetyChecker = NoOpSafetyChecker
+for _name in (
+    "cosmos_guardrail",
+    "cosmos_guardrail.cosmos_guardrail",
+):
+    sys.modules[_name] = _make_fake_module(_name)
+
+# diffusers._is_package_available() calls importlib_metadata.version() after
+# find_spec() succeeds; if the package isn't a real installed distribution,
+# version() raises PackageNotFoundError and the availability is set to False.
+# Patch importlib.metadata / importlib_metadata so "cosmos_guardrail" reports
+# version "0.0.0", making is_cosmos_guardrail_available() return True.
+import importlib.metadata as _im
+
+_real_version = _im.version
+def _patched_version(pkg):
+    if pkg == "cosmos_guardrail":
+        return "0.0.0"
+    return _real_version(pkg)
+_im.version = _patched_version
+
+# Also patch the standalone importlib_metadata if present (diffusers may use it)
+try:
+    import importlib_metadata as _im2
+    _real_version2 = _im2.version
+    def _patched_version2(pkg):
+        if pkg == "cosmos_guardrail":
+            return "0.0.0"
+        return _real_version2(pkg)
+    _im2.version = _patched_version2
+except ImportError:
+    pass
+
+# NOW import diffusers — _cosmos_guardrail_available will be True
+# The cosmos pipeline will import CosmosSafetyChecker from our fake module.
+# Some diffusers builds also expose a cosmos_guardrail shim inside the
+# pipelines package; patch it too if present, but don't fail if absent.
+try:
+    import diffusers.pipelines.cosmos.cosmos_guardrail as _cgg
+    _cgg.CosmosSafetyChecker = NoOpSafetyChecker
+except ModuleNotFoundError:
+    pass  # not present in this diffusers version — the sys.modules shim is enough
 
 # ============================================================
 # Section 2: Remaining imports
