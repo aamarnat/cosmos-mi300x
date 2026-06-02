@@ -1,10 +1,9 @@
 # ============================================================
-# Section 1: Monkeypatching — MUST be before any diffusers import
+# Section 1: Monkeypatching (MUST be before any diffusers import)
 # ============================================================
 import types, sys
 
 fake_module = types.ModuleType("cosmos_guardrail")
-
 
 class NoOpSafetyChecker:
     def __init__(self, *a, **kw): pass
@@ -12,7 +11,6 @@ class NoOpSafetyChecker:
     def check_text_safety(self, *a, **kw): return True
     def check_video_safety(self, *a, **kw): return True
     def __call__(self, *a, **kw): return None
-
 
 fake_module.CosmosSafetyChecker = NoOpSafetyChecker
 sys.modules["cosmos_guardrail"] = fake_module
@@ -31,11 +29,11 @@ import numpy as np
 import imageio
 from diffusers import Cosmos2_5_PredictBasePipeline
 
-
 # ============================================================
 # Section 3: collect_system_info() -> dict
 # ============================================================
-def collect_system_info() -> dict:
+def collect_system_info():
+    """Collect system information including GPU, ROCm, PyTorch, and diffusers details."""
     gpu_name = "N/A (rocminfo unavailable)"
     rocm_version = "N/A (rocminfo unavailable)"
 
@@ -46,21 +44,35 @@ def collect_system_info() -> dict:
         in_agent_section = False
         for line in rocminfo_output.splitlines():
             stripped = line.strip()
-            if "Agent" in stripped or "agent" in stripped:
+
+            # Detect agent sections (GPU devices)
+            if "Agent" in stripped and "Agent" == stripped.split()[0]:
                 in_agent_section = True
+            elif stripped.startswith("*****"):
+                in_agent_section = False
+
+            # Extract Marketing Name (preferred) from agent sections
             if in_agent_section and "Marketing Name" in stripped:
                 parts = stripped.split(":", 1)
                 if len(parts) == 2 and parts[1].strip():
-                    gpu_name = parts[1].strip()
+                    candidate = parts[1].strip()
+                    if candidate.lower() not in ("", "unknown"):
+                        gpu_name = candidate
+
+            # Extract Name: as fallback from agent sections
             if in_agent_section and "Name:" in stripped and gpu_name == "N/A (rocminfo unavailable)":
                 parts = stripped.split(":", 1)
                 if len(parts) == 2 and parts[1].strip():
-                    gpu_name = parts[1].strip()
-            if "ROCm" in stripped or "rocm" in stripped:
-                # Try to extract version from lines like "ROCm Runtime Version: 6.x.x"
-                parts = stripped.split(":", 1)
-                if len(parts) == 2 and parts[1].strip():
-                    rocm_version = parts[1].strip()
+                    candidate = parts[1].strip()
+                    if candidate.lower() not in ("", "unknown"):
+                        gpu_name = candidate
+
+            # Extract ROCm version
+            if "ROCm" in stripped or "rocm" in stripped.lower():
+                for token in stripped.split():
+                    if any(ch.isdigit() for ch in token):
+                        rocm_version = token.strip("()")
+                        break
     except (subprocess.CalledProcessError, FileNotFoundError):
         pass
 
@@ -71,10 +83,11 @@ def collect_system_info() -> dict:
     except Exception:
         torch_gpu_name = "N/A"
 
-    # Prefer torch-reported GPU name if rocminfo didn't find one
+    # Prefer torch's GPU name if rocminfo didn't find one
     if gpu_name == "N/A (rocminfo unavailable)" and torch_gpu_name != "N/A":
         gpu_name = torch_gpu_name
 
+    import diffusers
     diffusers_version = diffusers.__version__
 
     return {
@@ -86,11 +99,16 @@ def collect_system_info() -> dict:
         "timestamp": datetime.datetime.now().isoformat(),
     }
 
-
 # ============================================================
 # Section 4: StepTimingCallback class
 # ============================================================
 class StepTimingCallback:
+    """Callback for timing individual denoising steps.
+
+    Matches the diffusers callback_on_step_end signature:
+    (pipe, step_index, timestep, callback_kwargs) -> callback_kwargs
+    """
+
     def __init__(self):
         self.step_times = []
         self.step_start = None
@@ -107,57 +125,70 @@ class StepTimingCallback:
         self.step_start = now
         return callback_kwargs
 
-
 # ============================================================
 # Section 5: run_inference(dtype_name, dtype) -> dict
 # ============================================================
-def run_inference(dtype_name: str, dtype: torch.dtype) -> dict:
+def run_inference(dtype_name, dtype):
+    """Run a single inference benchmark with the given dtype.
+
+    Args:
+        dtype_name: String label for the dtype (e.g., "bf16", "fp16").
+        dtype: The torch dtype to use (e.g., torch.bfloat16, torch.float16).
+
+    Returns:
+        Dictionary with timing results, VRAM usage, and output file paths.
+    """
     MODEL_ID = "nvidia/Cosmos-Predict2.5-14B"
     REVISION = "diffusers/base/post-trained"
 
     print(f"\n{'='*60}")
-    print(f"  Running inference with {dtype_name} precision")
+    print(f"Running inference with {dtype_name} ({dtype})")
     print(f"{'='*60}")
 
-    # --- Phase A: Pipeline loading ---
+    # ---- Phase A: Pipeline loading ----
     print(f"[{dtype_name}] Loading pipeline...")
     torch.cuda.synchronize()
     t0 = time.time()
+
     pipe = Cosmos2_5_PredictBasePipeline.from_pretrained(
         MODEL_ID, revision=REVISION, torch_dtype=dtype
     )
     try:
         pipe = pipe.to("cuda")
     except torch.cuda.OutOfMemoryError:
-        print(f"[{dtype_name}] OOM during .to('cuda'), enabling model CPU offload...")
+        print(f"[{dtype_name}] OOM during .to('cuda'), enabling CPU offload and retrying...")
         pipe.enable_model_cpu_offload()
         pipe = pipe.to("cuda")
+
     torch.cuda.synchronize()
     t1 = time.time()
     load_time = t1 - t0
     print(f"[{dtype_name}] Pipeline loaded in {load_time:.3f}s")
 
-    # --- Phase B: Image preprocessing ---
+    # ---- Phase B: Image preprocessing ----
     print(f"[{dtype_name}] Preprocessing input image...")
     torch.cuda.synchronize()
     t0 = time.time()
+
     input_image = Image.open("input_frame.png")
     assert input_image.size == (1280, 704), (
-        f"Expected input image size (1280, 704), got {input_image.size}"
+        f"Expected input_frame.png to be 1280x704, got {input_image.size}"
     )
     input_image = input_image.convert("RGB")
+
     torch.cuda.synchronize()
     t1 = time.time()
     preprocess_time = t1 - t0
-    print(f"[{dtype_name}] Image preprocessed in {preprocess_time:.3f}s")
+    print(f"[{dtype_name}] Preprocessing done in {preprocess_time:.3f}s")
 
-    # --- Phase C: Denoising / generation ---
+    # ---- Phase C: Denoising / generation ----
     print(f"[{dtype_name}] Running denoising (25 frames, 35 steps)...")
     timer_callback = StepTimingCallback()
     torch.cuda.reset_peak_memory_stats()
 
     torch.cuda.synchronize()
     t0 = time.time()
+
     result = pipe(
         prompt="A ball rolls across a table. The ball moves smoothly from left to right.",
         negative_prompt="blurry, distorted, low quality",
@@ -166,24 +197,24 @@ def run_inference(dtype_name: str, dtype: torch.dtype) -> dict:
         num_inference_steps=35,
         callback_on_step_end=timer_callback,
     )
+
     torch.cuda.synchronize()
     t1 = time.time()
 
     # Record the final step time
     if timer_callback.step_start is not None:
-        timer_callback.step_times.append(time.time() - timer_callback.step_start)
+        timer_callback.step_times.append(t1 - timer_callback.step_start)
 
-    peak_vram = torch.cuda.max_memory_allocated() / (1024**3)
+    peak_vram = torch.cuda.max_memory_allocated() / (1024 ** 3)
     denoise_time = t1 - t0
-    print(f"[{dtype_name}] Denoising completed in {denoise_time:.3f}s")
-    print(f"[{dtype_name}] Peak VRAM: {peak_vram:.2f} GiB")
+    print(f"[{dtype_name}] Denoising done in {denoise_time:.3f}s, peak VRAM: {peak_vram:.2f} GiB")
 
-    # --- Phase D: Video saving ---
+    # ---- Phase D: Video saving ----
     print(f"[{dtype_name}] Saving output files...")
     torch.cuda.synchronize()
     t0 = time.time()
 
-    frames = result.frames[0]  # list of PIL Images
+    frames = result.frames[0]  # List of PIL Images
 
     # Save first and last frames
     first_frame_path = f"cosmos_{dtype_name}_frame_first.png"
@@ -194,16 +225,18 @@ def run_inference(dtype_name: str, dtype: torch.dtype) -> dict:
     # Convert PIL frames to numpy arrays for imageio
     np_frames = [np.array(f) for f in frames]
 
-    # Save videos
+    # Save video at 5 fps
     video_5fps_path = f"cosmos_output_{dtype_name}_5fps.mp4"
-    video_16fps_path = f"cosmos_output_{dtype_name}_16fps.mp4"
     imageio.mimwrite(video_5fps_path, np_frames, fps=5, codec="h264")
+
+    # Save video at 16 fps
+    video_16fps_path = f"cosmos_output_{dtype_name}_16fps.mp4"
     imageio.mimwrite(video_16fps_path, np_frames, fps=16, codec="h264")
 
     torch.cuda.synchronize()
     t1 = time.time()
     save_time = t1 - t0
-    print(f"[{dtype_name}] Files saved in {save_time:.3f}s")
+    print(f"[{dtype_name}] Saving done in {save_time:.3f}s")
 
     output_files = [first_frame_path, last_frame_path, video_5fps_path, video_16fps_path]
 
@@ -229,11 +262,19 @@ def run_inference(dtype_name: str, dtype: torch.dtype) -> dict:
         "output_files": output_files,
     }
 
-
 # ============================================================
 # Section 6: Report generation
 # ============================================================
-def generate_markdown_report(system_info: dict, results: list) -> str:
+def generate_markdown_report(system_info, results):
+    """Generate a Markdown benchmark report.
+
+    Args:
+        system_info: Dict from collect_system_info().
+        results: List of dicts from run_inference().
+
+    Returns:
+        Markdown string.
+    """
     lines = []
     lines.append("# Cosmos 2.5 Predict 14B Benchmark Results\n")
 
@@ -283,31 +324,39 @@ def generate_markdown_report(system_info: dict, results: list) -> str:
         lines.append("")
 
     # Precision comparison
-    if len(results) >= 2:
-        lines.append("## Precision Comparison\n")
-        lines.append("| Metric | " + " | ".join(r["dtype_name"] for r in results) + " |")
-        lines.append("|--------|" + "|".join("-------" for _ in results) + "|")
-        lines.append(
-            "| Total Time (s) | "
-            + " | ".join(f"{r['total_time']:.3f}" for r in results)
-            + " |"
-        )
-        lines.append(
-            "| Denoise Time (s) | "
-            + " | ".join(f"{r['denoise_time']:.3f}" for r in results)
-            + " |"
-        )
-        lines.append(
-            "| Peak VRAM (GiB) | "
-            + " | ".join(f"{r['peak_vram_gib']:.2f}" for r in results)
-            + " |"
-        )
-        lines.append("")
+    lines.append("## Precision Comparison\n")
+    lines.append("| Metric | " + " | ".join(r["dtype_name"] for r in results) + " |")
+    lines.append("|--------|" + "|".join("--------|" for _ in results))
+    lines.append(
+        "| Total Time (s) | "
+        + " | ".join(f"{r['total_time']:.3f}" for r in results)
+        + " |"
+    )
+    lines.append(
+        "| Denoise Time (s) | "
+        + " | ".join(f"{r['denoise_time']:.3f}" for r in results)
+        + " |"
+    )
+    lines.append(
+        "| Peak VRAM (GiB) | "
+        + " | ".join(f"{r['peak_vram_gib']:.2f}" for r in results)
+        + " |"
+    )
+    lines.append("")
 
     return "\n".join(lines)
 
 
-def generate_json_report(system_info: dict, results: list) -> str:
+def generate_json_report(system_info, results):
+    """Generate a JSON benchmark report.
+
+    Args:
+        system_info: Dict from collect_system_info().
+        results: List of dicts from run_inference().
+
+    Returns:
+        JSON string.
+    """
     report = {
         "system_info": system_info,
         "results": results,
@@ -319,31 +368,26 @@ def generate_json_report(system_info: dict, results: list) -> str:
     }
     return json.dumps(report, indent=2)
 
-
 # ============================================================
 # Section 7: Main block
 # ============================================================
 if __name__ == "__main__":
     print("=" * 60)
-    print("  Cosmos 2.5 Predict 14B — Benchmark Script")
+    print("  Cosmos 2.5 Predict 14B — E2E Benchmark")
     print("=" * 60)
 
+    # Collect system info
     system_info = collect_system_info()
-    print(f"\nSystem Info:")
-    print(f"  GPU:              {system_info['gpu_name']}")
-    print(f"  ROCm Version:     {system_info['rocm_version']}")
-    print(f"  PyTorch Version:  {system_info['pytorch_version']}")
-    print(f"  HIP Version:      {system_info['hip_version']}")
-    print(f"  Diffusers:        {system_info['diffusers_version']}")
-    print(f"  Timestamp:        {system_info['timestamp']}")
+    print("\nSystem Information:")
+    for key, value in system_info.items():
+        print(f"  {key}: {value}")
 
+    # Run inference benchmarks
     results = []
 
-    # Run bf16 inference
     bf16_result = run_inference("bf16", torch.bfloat16)
     results.append(bf16_result)
 
-    # Run fp16 inference
     fp16_result = run_inference("fp16", torch.float16)
     results.append(fp16_result)
 
