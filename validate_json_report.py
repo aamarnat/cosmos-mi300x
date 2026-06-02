@@ -135,8 +135,9 @@ if fp16_section is not None:
 def scan_for_placeholders(obj, path: str = "root") -> None:
     """Recursively walk obj; fail on any string matching a placeholder pattern."""
     if isinstance(obj, str):
+        upper = obj.upper()
         for pat in PLACEHOLDER_PATTERNS:
-            if pat in obj:
+            if pat.upper() in upper:
                 fail(f"Placeholder pattern '{pat}' found at {path}: {obj!r}")
                 break  # report once per string value
     elif isinstance(obj, dict):
