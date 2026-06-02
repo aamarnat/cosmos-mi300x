@@ -7,34 +7,37 @@
 # What this script does:
 #   1. Resolves the repo root (the directory containing this script).
 #   2. Builds the Docker image from Dockerfile.cosmos, tagged cosmos-benchmark.
-#   3. Creates a host-side output directory  (<repo-root>/output).
+#   3. Creates a host-side output directory (<repo-root>/output).
 #   4. Runs the container with every mandatory ROCm flag, mounting:
 #        ~/.cache/huggingface  → /root/.cache/huggingface  (weight cache)
 #        <repo-root>/output   → /workspace/output          (artefacts land here)
 #   5. After the run, lists every artefact written to the output directory.
 
-set -euo pipefail
+set -e
 
 # ── Colour helpers ─────────────────────────────────────────────────────────────
 _bold=$'\e[1m'
 _cyan=$'\e[1;36m'
 _green=$'\e[1;32m'
 _yellow=$'\e[1;33m'
+_red=$'\e[1;31m'
 _reset=$'\e[0m'
 
 banner() {
-    local width=70
+    local width=72
     local msg=" $* "
     local pad=$(( (width - ${#msg}) / 2 ))
+    (( pad < 0 )) && pad=0
     printf '\n%s' "${_cyan}"
-    printf '%0.s═' $(seq 1 $width)
-    printf '\n%*s%s%*s\n' $pad '' "${_bold}${msg}${_cyan}" $pad ''
-    printf '%0.s═' $(seq 1 $width)
+    printf '═%.0s' $(seq 1 "$width")
+    printf '\n%*s%s%*s\n' "$pad" '' "${_bold}${msg}${_cyan}" "$pad" ''
+    printf '═%.0s' $(seq 1 "$width")
     printf '%s\n\n' "${_reset}"
 }
 
-info()    { printf '%s[INFO]%s  %s\n'    "${_green}"  "${_reset}" "$*"; }
-warn()    { printf '%s[WARN]%s  %s\n'    "${_yellow}" "${_reset}" "$*"; }
+info()  { printf '%s[INFO]%s  %s\n' "${_green}"  "${_reset}" "$*"; }
+warn()  { printf '%s[WARN]%s  %s\n' "${_yellow}" "${_reset}" "$*"; }
+err()   { printf '%s[ERR ]%s  %s\n' "${_red}"    "${_reset}" "$*" >&2; }
 
 # ── Configuration ──────────────────────────────────────────────────────────────
 IMAGE_TAG="cosmos-benchmark"
@@ -49,22 +52,24 @@ OUTPUT_DIR="${REPO_DIR}/output"
 # HuggingFace weight cache on the host.
 HF_CACHE_DIR="${HOME}/.cache/huggingface"
 
-# ── Pre-flight checks ──────────────────────────────────────────────────────────
+# ── Pre-flight checks ─────────────────────────────────────────────────────────
 if ! command -v docker &>/dev/null; then
-    echo "ERROR: docker is not installed or not on PATH." >&2
+    err "docker is not installed or not on PATH."
     exit 1
 fi
 
 if [[ ! -f "${REPO_DIR}/${DOCKERFILE}" ]]; then
-    echo "ERROR: ${DOCKERFILE} not found in ${REPO_DIR}" >&2
+    err "${DOCKERFILE} not found in ${REPO_DIR}"
     exit 1
 fi
 
-# Ensure host directories exist.
+# Ensure host directories exist before docker tries to bind-mount them.
 mkdir -p "${OUTPUT_DIR}"
 mkdir -p "${HF_CACHE_DIR}"
 
-# ── Step 1: Build the Docker image ────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 1 — Build the Docker image
+# ══════════════════════════════════════════════════════════════════════════════
 banner "STEP 1 / 2 — Building Docker image: ${IMAGE_TAG}"
 info "Dockerfile : ${REPO_DIR}/${DOCKERFILE}"
 info "Image tag  : ${IMAGE_TAG}"
@@ -77,42 +82,45 @@ docker build \
 
 info "Image built successfully → ${IMAGE_TAG}"
 
-# ── Step 2: Run the container ─────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+# STEP 2 — Run the container
+# ══════════════════════════════════════════════════════════════════════════════
 banner "STEP 2 / 2 — Running Cosmos benchmark inside container"
 info "ROCm device flags : --device=/dev/kfd --device=/dev/dri"
 info "HF cache mount    : ${HF_CACHE_DIR} → /root/.cache/huggingface"
-info "Output mount      : ${OUTPUT_DIR}   → /workspace/output"
+info "Output mount      : ${OUTPUT_DIR} → /workspace/output"
 info "Visible GPU       : HIP_VISIBLE_DEVICES=0"
 echo ""
 
+# The benchmark script writes all artefacts (.mp4, .png, .json, .md) to its
+# CWD.  We set the container's working directory to /workspace/output (the
+# bind-mounted host output directory) so every file lands on the host.
+# benchmark_cosmos.py is already COPYed into /workspace by Dockerfile.cosmos.
+
 docker run --rm \
-    `# ── ROCm / HIP mandatory flags ───────────────────────────────────` \
     --device=/dev/kfd \
     --device=/dev/dri \
     --group-add video \
     --security-opt seccomp=unconfined \
     --ipc=host \
     --shm-size 16G \
-    `# ── GPU selection & ROCm tuning env vars ─────────────────────────` \
     -e HIP_VISIBLE_DEVICES=0 \
     -e PYTORCH_ROCM_ARCH=gfx942 \
     -e HSA_OVERRIDE_GFX_VERSION=9.4.2 \
-    `# ── HuggingFace weight cache (persisted on host) ──────────────────` \
     -v "${HF_CACHE_DIR}:/root/.cache/huggingface" \
-    `# ── Benchmark script & output directory (persisted on host) ───────` \
-    -v "${REPO_DIR}/benchmark_cosmos.py:/workspace/benchmark_cosmos.py:ro" \
     -v "${OUTPUT_DIR}:/workspace/output" \
-    `# ── Working directory inside the container ────────────────────────` \
-    -w /workspace \
+    -w /workspace/output \
     "${IMAGE_TAG}" \
-    python3 benchmark_cosmos.py --output-dir /workspace/output
+    python3 /workspace/benchmark_cosmos.py
 
-# ── Results summary ───────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+# Results summary
+# ══════════════════════════════════════════════════════════════════════════════
 banner "Benchmark complete — output files"
 info "Host output directory: ${OUTPUT_DIR}"
 echo ""
 
-if compgen -G "${OUTPUT_DIR}/*" &>/dev/null; then
+if ls "${OUTPUT_DIR}"/* &>/dev/null 2>&1; then
     ls -lh "${OUTPUT_DIR}"/
 else
     warn "No output files found in ${OUTPUT_DIR}."
