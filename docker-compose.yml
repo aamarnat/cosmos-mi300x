@@ -1,0 +1,25 @@
+version: "3.8"
+
+services:
+  cosmos:
+    build: .
+    image: cosmos3-mi300x:latest
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    group_add:
+      - video
+      - render
+    volumes:
+      - .:/workspace
+      - ${MODEL_CACHE_DIR:-./model_cache}:/root/.cache/huggingface
+      - ./outputs:/workspace/outputs
+    environment:
+      - HSA_OVERRIDE_GFX_VERSION=9.4.2
+      - PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
+      - HIP_VISIBLE_DEVICES=0
+      - ROCR_VISIBLE_DEVICES=0
+      - HF_TOKEN=${HF_TOKEN:-}
+    shm_size: "16gb"
+    stdin_open: true
+    tty: true
