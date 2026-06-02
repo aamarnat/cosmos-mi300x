@@ -1,141 +1,168 @@
-"""
-generate_input_image.py
-Generates a synthetic 1280×704 PNG image of a red ball resting on a wooden
-table, complete with a drop shadow and a gradient sky background.
-Requires only Pillow (pip install pillow).
-"""
+#!/usr/bin/env python3
+"""Generate a synthetic 1280x704 PNG image of a red ball on a wooden table."""
 
 import os
 from PIL import Image, ImageDraw, ImageFilter
 
-# ── Canvas ────────────────────────────────────────────────────────────────────
-WIDTH, HEIGHT = 1280, 704
-img = Image.new("RGB", (WIDTH, HEIGHT))
-draw = ImageDraw.Draw(img)
+WIDTH = 1280
+HEIGHT = 704
+OUTPUT_PATH = "input_image.png"
 
-# ── 1. Sky gradient background (top half) ────────────────────────────────────
-SKY_TOP    = (135, 195, 235)   # light cerulean at the very top
-SKY_BOTTOM = (210, 232, 248)   # pale blue just above the table
 
-TABLE_Y = HEIGHT // 2          # table surface starts at the vertical midpoint
+def draw_gradient_sky(draw: ImageDraw.ImageDraw) -> None:
+    """Draw a vertical gradient background for the upper half (sky area)."""
+    sky_bottom = HEIGHT // 2
+    top_color = (135, 180, 235)      # light blue
+    bottom_color = (200, 215, 235)   # pale blue-grey near horizon
+    for y in range(sky_bottom):
+        t = y / max(sky_bottom - 1, 1)
+        r = int(top_color[0] + (bottom_color[0] - top_color[0]) * t)
+        g = int(top_color[1] + (bottom_color[1] - top_color[1]) * t)
+        b = int(top_color[2] + (bottom_color[2] - top_color[2]) * t)
+        draw.line([(0, y), (WIDTH - 1, y)], fill=(r, g, b))
 
-for y in range(TABLE_Y):
-    t = y / (TABLE_Y - 1)
-    r = int(SKY_TOP[0] + (SKY_BOTTOM[0] - SKY_TOP[0]) * t)
-    g = int(SKY_TOP[1] + (SKY_BOTTOM[1] - SKY_TOP[1]) * t)
-    b = int(SKY_TOP[2] + (SKY_BOTTOM[2] - SKY_TOP[2]) * t)
-    draw.line([(0, y), (WIDTH, y)], fill=(r, g, b))
 
-# ── 2. Wooden table surface (lower half) ─────────────────────────────────────
-# Base wood colour
-WOOD_TOP    = (139, 90,  43)   # mid-brown at the top edge of the table
-WOOD_BOTTOM = ( 90, 55,  20)   # darker brown at the very bottom
+def draw_table(draw: ImageDraw.ImageDraw) -> None:
+    """Draw a wooden table surface filling the lower half of the image."""
+    table_top_y = HEIGHT // 2
+    base_color = (139, 90, 43)  # medium brown
 
-for y in range(TABLE_Y, HEIGHT):
-    t = (y - TABLE_Y) / (HEIGHT - TABLE_Y - 1)
-    r = int(WOOD_TOP[0] + (WOOD_BOTTOM[0] - WOOD_TOP[0]) * t)
-    g = int(WOOD_TOP[1] + (WOOD_BOTTOM[1] - WOOD_TOP[1]) * t)
-    b = int(WOOD_TOP[2] + (WOOD_BOTTOM[2] - WOOD_TOP[2]) * t)
-    draw.line([(0, y), (WIDTH, y)], fill=(r, g, b))
+    # Vertical gradient to give depth to the table surface
+    for y in range(table_top_y, HEIGHT):
+        t = (y - table_top_y) / max(HEIGHT - table_top_y - 1, 1)
+        darken = int(30 * t)
+        r = max(base_color[0] - darken, 0)
+        g = max(base_color[1] - darken, 0)
+        b = max(base_color[2] - darken, 0)
+        draw.line([(0, y), (WIDTH - 1, y)], fill=(r, g, b))
 
-# Wood grain: subtle horizontal streaks
-import random
-rng = random.Random(42)         # fixed seed → deterministic output
-for _ in range(120):
-    grain_y  = rng.randint(TABLE_Y + 2, HEIGHT - 2)
-    grain_x0 = rng.randint(0, WIDTH // 2)
-    grain_x1 = grain_x0 + rng.randint(80, 400)
-    grain_x1 = min(grain_x1, WIDTH)
-    alpha    = rng.randint(18, 45)
-    # Blend a darker or lighter streak on top of the existing pixel
-    darken = rng.choice([True, False])
-    for gx in range(grain_x0, grain_x1):
-        base = img.getpixel((gx, grain_y))
-        if darken:
-            streak = tuple(max(0, c - alpha) for c in base)
-        else:
-            streak = tuple(min(255, c + alpha // 2) for c in base)
-        img.putpixel((gx, grain_y), streak)
+    # Draw subtle horizontal wood-grain lines
+    import random
+    rng = random.Random(42)  # deterministic seed for reproducibility
+    for y in range(table_top_y + 4, HEIGHT, 6):
+        alpha = rng.randint(8, 25)
+        offset = rng.randint(-2, 2)
+        color_shift = rng.choice([-1, 1]) * alpha
+        t = (y - table_top_y) / max(HEIGHT - table_top_y - 1, 1)
+        darken = int(30 * t)
+        r = max(min(base_color[0] - darken + color_shift, 255), 0)
+        g = max(min(base_color[1] - darken + color_shift // 2, 255), 0)
+        b = max(min(base_color[2] - darken + color_shift // 3, 255), 0)
+        draw.line([(0, y + offset), (WIDTH - 1, y + offset)], fill=(r, g, b))
 
-# Table front edge highlight
-EDGE_H = 6
-for ey in range(TABLE_Y, TABLE_Y + EDGE_H):
-    t = (ey - TABLE_Y) / EDGE_H
-    highlight = tuple(int(200 - 60 * t) for _ in range(3))
-    draw.line([(0, ey), (WIDTH, ey)], fill=(
-        int(180 - 40 * t),
-        int(120 - 30 * t),
-        int( 60 - 15 * t),
-    ))
+    # Thin highlight line at the table edge for realism
+    draw.line([(0, table_top_y), (WIDTH - 1, table_top_y)], fill=(170, 120, 70), width=2)
 
-# ── 3. Ball geometry ─────────────────────────────────────────────────────────
-BALL_R  = 110                       # radius in pixels
-BALL_CX = WIDTH  // 2               # horizontally centred
-BALL_CY = TABLE_Y - BALL_R          # ball sits exactly on the table surface
 
-# ── 4. Drop shadow (dark ellipse, blurred) ───────────────────────────────────
-SHADOW_LAYER = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-sdraw = ImageDraw.Draw(SHADOW_LAYER)
+def draw_shadow(image: Image.Image, ball_cx: int, ball_cy: int, ball_radius: int) -> Image.Image:
+    """Draw an elliptical shadow beneath the ball, blurred for softness."""
+    shadow_layer = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shadow_layer)
 
-SW = int(BALL_R * 1.8)             # shadow half-width
-SH = int(BALL_R * 0.35)           # shadow half-height (flat ellipse)
-SX, SY = BALL_CX, TABLE_Y + 4     # shadow sits just on the table surface
+    shadow_cx = ball_cx + 8  # slight offset to the right
+    shadow_cy = ball_cy + ball_radius - 2  # just beneath ball bottom
+    shadow_rx = int(ball_radius * 1.3)
+    shadow_ry = int(ball_radius * 0.35)
 
-sdraw.ellipse(
-    [SX - SW, SY - SH, SX + SW, SY + SH],
-    fill=(30, 18, 5, 160),
-)
-SHADOW_LAYER = SHADOW_LAYER.filter(ImageFilter.GaussianBlur(radius=18))
-img = img.convert("RGBA")
-img = Image.alpha_composite(img, SHADOW_LAYER)
-draw = ImageDraw.Draw(img)         # refresh draw handle after composite
+    sd.ellipse(
+        [
+            shadow_cx - shadow_rx,
+            shadow_cy - shadow_ry,
+            shadow_cx + shadow_rx,
+            shadow_cy + shadow_ry,
+        ],
+        fill=(0, 0, 0, 100),
+    )
 
-# ── 5. Ball body (red) ───────────────────────────────────────────────────────
-BX0, BY0 = BALL_CX - BALL_R, BALL_CY - BALL_R
-BX1, BY1 = BALL_CX + BALL_R, BALL_CY + BALL_R
-draw.ellipse([BX0, BY0, BX1, BY1], fill=(200, 30, 30, 255))
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=10))
 
-# ── 6. Specular highlight (white oval, top-left of ball) ─────────────────────
-HL_LAYER = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-hdraw = ImageDraw.Draw(HL_LAYER)
+    # Composite the shadow onto the main image
+    image = image.convert("RGBA")
+    image = Image.alpha_composite(image, shadow_layer)
+    return image
 
-HL_CX = BALL_CX - int(BALL_R * 0.32)
-HL_CY = BALL_CY - int(BALL_R * 0.38)
-HL_W  = int(BALL_R * 0.42)
-HL_H  = int(BALL_R * 0.28)
 
-hdraw.ellipse(
-    [HL_CX - HL_W, HL_CY - HL_H, HL_CX + HL_W, HL_CY + HL_H],
-    fill=(255, 255, 255, 170),
-)
-HL_LAYER = HL_LAYER.filter(ImageFilter.GaussianBlur(radius=14))
-img = Image.alpha_composite(img, HL_LAYER)
+def draw_ball(draw: ImageDraw.ImageDraw, cx: int, cy: int, radius: int) -> None:
+    """Draw a red ball with a specular highlight for a 3-D look."""
+    # Base red circle
+    draw.ellipse(
+        [cx - radius, cy - radius, cx + radius, cy + radius],
+        fill=(200, 30, 30),
+        outline=(150, 20, 20),
+        width=2,
+    )
 
-# ── 7. Ambient rim light (subtle bright edge on the bottom-right of the ball) ─
-RIM_LAYER = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-rdraw = ImageDraw.Draw(RIM_LAYER)
+    # Darker crescent on the lower-right for shading
+    shade_offset_x = radius // 5
+    shade_offset_y = radius // 5
+    shade_radius = radius - 3
+    for ring in range(shade_radius, shade_radius - 15, -1):
+        t = (shade_radius - ring) / 15.0
+        r = int(200 - 80 * t)
+        g = int(30 - 20 * t)
+        b = int(30 - 20 * t)
+        a_offset_x = int(shade_offset_x * t)
+        a_offset_y = int(shade_offset_y * t)
+        draw.ellipse(
+            [
+                cx + a_offset_x - ring,
+                cy + a_offset_y - ring,
+                cx + a_offset_x + ring,
+                cy + a_offset_y + ring,
+            ],
+            outline=(r, g, b),
+        )
 
-RIM_CX = BALL_CX + int(BALL_R * 0.38)
-RIM_CY = BALL_CY + int(BALL_R * 0.42)
-RIM_R  = int(BALL_R * 0.55)
+    # Specular highlight (small white ellipse upper-left)
+    hl_cx = cx - radius // 3
+    hl_cy = cy - radius // 3
+    hl_rx = radius // 4
+    hl_ry = radius // 5
+    draw.ellipse(
+        [hl_cx - hl_rx, hl_cy - hl_ry, hl_cx + hl_rx, hl_cy + hl_ry],
+        fill=(255, 255, 255),
+    )
 
-rdraw.ellipse(
-    [RIM_CX - RIM_R, RIM_CY - RIM_R, RIM_CX + RIM_R, RIM_CY + RIM_R],
-    fill=(255, 120, 100, 55),
-)
-RIM_LAYER = RIM_LAYER.filter(ImageFilter.GaussianBlur(radius=22))
-img = Image.alpha_composite(img, RIM_LAYER)
+    # Secondary, smaller highlight for extra gloss
+    hl2_cx = cx - radius // 5
+    hl2_cy = cy - radius // 2
+    hl2_r = radius // 8
+    draw.ellipse(
+        [hl2_cx - hl2_r, hl2_cy - hl2_r, hl2_cx + hl2_r, hl2_cy + hl2_r],
+        fill=(255, 230, 230),
+    )
 
-# ── 8. Save ───────────────────────────────────────────────────────────────────
-OUTPUT = "input_image.png"
-img_rgb = img.convert("RGB")        # PNG supports RGB; drop alpha channel
 
-# Verify exact resolution before saving
-assert img_rgb.size == (WIDTH, HEIGHT), (
-    f"Resolution mismatch: got {img_rgb.size}, expected ({WIDTH}, {HEIGHT})"
-)
+def main() -> None:
+    image = Image.new("RGB", (WIDTH, HEIGHT), (200, 215, 235))
+    draw = ImageDraw.Draw(image)
 
-img_rgb.save(OUTPUT, format="PNG", optimize=False)
+    # 1. Sky gradient background
+    draw_gradient_sky(draw)
 
-file_bytes = os.path.getsize(OUTPUT)
-print(f"Saved '{OUTPUT}'  —  {WIDTH}×{HEIGHT} px  —  {file_bytes:,} bytes")
+    # 2. Wooden table
+    draw_table(draw)
+
+    # 3. Ball parameters — sitting on the table
+    ball_radius = 60
+    ball_cx = WIDTH // 2
+    table_top_y = HEIGHT // 2
+    ball_cy = table_top_y - ball_radius + 4  # resting just on the surface
+
+    # 4. Shadow (composited as a semi-transparent blurred layer)
+    image = draw_shadow(image, ball_cx, ball_cy, ball_radius)
+
+    # 5. Ball (drawn on the composited image)
+    draw = ImageDraw.Draw(image)
+    draw_ball(draw, ball_cx, ball_cy, ball_radius)
+
+    # 6. Save as RGB PNG
+    image = image.convert("RGB")
+    image.save(OUTPUT_PATH, format="PNG")
+
+    file_size = os.path.getsize(OUTPUT_PATH)
+    print(f"Saved {OUTPUT_PATH} ({WIDTH}x{HEIGHT}) — {file_size} bytes")
+
+
+if __name__ == "__main__":
+    main()
