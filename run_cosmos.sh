@@ -2,7 +2,7 @@
 # chmod +x run_cosmos.sh
 #
 # run_cosmos.sh — Orchestrates the full Cosmos benchmark workflow:
-#   1. Generate input image (locally, before Docker)
+#   1. Generate input image (runs locally, before Docker)
 #   2. Build the ROCm-based Docker image
 #   3. Run the benchmark inside the container
 #   4. Print a summary of all expected output files
@@ -65,13 +65,17 @@ echo '==> Step 3: Running Cosmos benchmark...'
 # Flag notes:
 #   --device=/dev/kfd          : exposes the KFD (kernel fusion driver) for ROCm
 #   --device=/dev/dri          : exposes DRM render nodes for GPU access
-#   --group-add video          : adds the container user to the 'video' group
-#   --security-opt seccomp=unconfined : required for ROCm HSA runtime
+#   --group-add video          : adds the container user to the 'video' group (required
+#                                by ROCm to access /dev/dri render nodes)
+#   --security-opt seccomp=unconfined : required for ROCm HSA runtime syscalls
 #   --ipc=host                 : shares the host IPC namespace (needed by ROCm)
 #   --shm-size 16G             : enlarges /dev/shm for large model tensors
 #   -e HIP_VISIBLE_DEVICES=0   : restricts ROCm to GPU 0
 #   -v ...huggingface          : mounts the HF model cache so weights are reused
-#   -v $(pwd):/workspace       : mounts the current directory as /workspace
+#                                across runs without re-downloading
+#   -v $(pwd):/workspace       : mounts the current directory as /workspace so
+#                                all output files (JSON, Markdown, MP4, PNG) are
+#                                written back to the host filesystem
 #   -w /workspace              : sets the working directory inside the container
 docker run --rm \
     --device=/dev/kfd \
@@ -97,6 +101,10 @@ echo '==> Step 4: Benchmark complete — output file summary'
 echo ""
 
 # Full list of files expected to be produced by the benchmark run.
+# Video outputs: four combinations of dtype (bf16/fp16) x fps (5/16).
+# Frame images: first and last frame extracted for each dtype.
+# Reports: Markdown human-readable report and JSON machine-readable results.
+# Input:   the generated input frame used as conditioning image.
 EXPECTED_FILES=(
     "cosmos_output_bf16_5fps.mp4"
     "cosmos_output_bf16_16fps.mp4"
@@ -131,6 +139,7 @@ echo ""
 echo "    Summary: ${FOUND} found, ${MISSING} missing (of ${#EXPECTED_FILES[@]} expected)"
 echo ""
 
+# Warn if any outputs are absent — the benchmark may have failed silently.
 if [[ "${MISSING}" -gt 0 ]]; then
     echo "WARNING: ${MISSING} expected output file(s) were not found." >&2
     echo "         Check the benchmark log above for errors." >&2
