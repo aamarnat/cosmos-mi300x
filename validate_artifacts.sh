@@ -3,13 +3,24 @@
 # Verifies that every expected output artifact from run_cosmos.sh exists and
 # is non-zero in size.
 #
+# Expected artifacts (10 total):
+#   - 2 report files   (.md, .json)
+#   - 4 video files    (.mp4)
+#   - 4 frame images   (.png)
+#
 # Exit 0 on full success; exit 1 if any file is missing or zero-size.
 
 set -uo pipefail
 
 # ---------------------------------------------------------------------------
-# Expected artifacts (8 total)
+# Expected artifacts (10 total)
 # ---------------------------------------------------------------------------
+
+# Report files (2 required)
+REPORT_FILES=(
+    "cosmos_benchmark_results.md"
+    "cosmos_benchmark_results.json"
+)
 
 # Video files (4 required)
 VIDEO_FILES=(
@@ -52,6 +63,13 @@ validate_file() {
     # 3. Print the filename and its size for confirmation
     echo "  [OK]   $(ls -lh "$f")"
 }
+
+echo ""
+echo "=== Checking report files (2 required) ==="
+echo ""
+for f in "${REPORT_FILES[@]}"; do
+    validate_file "$f"
+done
 
 echo ""
 echo "=== Checking video files (4 required) ==="
