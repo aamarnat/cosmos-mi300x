@@ -1,0 +1,34 @@
+FROM rocm/pytorch:rocm7.2.2_ubuntu24.04_py3.12_pytorch_release_2.10.0
+
+# ── Environment hints for MI300X / gfx942 ─────────────────────────────────────
+ENV PYTORCH_ROCM_ARCH=gfx942
+ENV HSA_OVERRIDE_GFX_VERSION=9.4.2
+
+# ── System dependencies ────────────────────────────────────────────────────────
+# ffmpeg       — video encoding / decoding at runtime
+# libgl1       — OpenGL shared library required by some CV packages
+# libglib2.0-0 — glib runtime pulled in by libgl1 and imageio backends
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ffmpeg \
+        libgl1 \
+        libglib2.0-0 && \
+    rm -rf /var/lib/apt/lists/*
+
+# ── Python dependencies ────────────────────────────────────────────────────────
+RUN pip install --no-cache-dir \
+    "diffusers>=0.37.0" \
+    "transformers>=4.48.0" \
+    accelerate \
+    safetensors \
+    imageio \
+    imageio-ffmpeg \
+    pillow \
+    sentencepiece \
+    protobuf
+
+# ── Working directory & benchmark script ───────────────────────────────────────
+WORKDIR /workspace
+COPY benchmark_cosmos.py .
+
+CMD ["python", "benchmark_cosmos.py"]
