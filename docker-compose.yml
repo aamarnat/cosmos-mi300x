@@ -3,7 +3,7 @@ version: "3.8"
 services:
   cosmos:
     build: .
-    image: cosmos3-mi300x:latest
+    image: cosmos3-mi300x:db72986
     devices:
       - /dev/kfd
       - /dev/dri
