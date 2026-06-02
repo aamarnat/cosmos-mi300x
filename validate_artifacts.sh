@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # validate_artifacts.sh
-# Verifies that every expected output artifact from run_cosmos.sh exists and is non-zero in size.
-# Exit 0 on full success; exit 1 if any file is missing or empty.
+# Verifies that every expected output artifact from run_cosmos.sh exists and
+# is non-zero in size.
+#
+# Exit 0 on full success; exit 1 if any file is missing or zero-size.
 
-set -euo pipefail
+set -uo pipefail
 
 # ---------------------------------------------------------------------------
-# Expected artifacts
+# Expected artifacts (8 total)
 # ---------------------------------------------------------------------------
+
+# Video files (4 required)
 VIDEO_FILES=(
     "cosmos_output_bf16_5fps.mp4"
     "cosmos_output_bf16_16fps.mp4"
@@ -15,6 +19,7 @@ VIDEO_FILES=(
     "cosmos_output_fp16_16fps.mp4"
 )
 
+# Frame images (4 required)
 FRAME_FILES=(
     "cosmos_first_frame_bf16.png"
     "cosmos_last_frame_bf16.png"
@@ -22,75 +27,59 @@ FRAME_FILES=(
     "cosmos_last_frame_fp16.png"
 )
 
-ALL_FILES=("${VIDEO_FILES[@]}" "${FRAME_FILES[@]}")
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-CYAN='\033[0;36m'
-BOLD='\033[1m'
-RESET='\033[0m'
-
-print_header() {
-    echo ""
-    echo -e "${BOLD}${CYAN}=== $* ===${RESET}"
-    echo ""
-}
-
 # ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
 FAILED_FILES=()
 
-check_group() {
-    local label="$1"
-    shift
-    local files=("$@")
+validate_file() {
+    local f="$1"
 
-    print_header "$label"
+    # 1. Check the file exists
+    if ! test -f "$f"; then
+        echo "  [FAIL] $f — file does not exist"
+        FAILED_FILES+=("$f (missing)")
+        return
+    fi
 
-    for f in "${files[@]}"; do
-        # --- existence check ---
-        if ! test -f "$f"; then
-            echo -e "  ${RED}[MISSING]${RESET}  $f"
-            FAILED_FILES+=("$f (missing)")
-            continue
-        fi
+    # 2. Check the file has size > 0 bytes
+    if ! test -s "$f"; then
+        echo "  [FAIL] $f — file exists but is zero-size"
+        FAILED_FILES+=("$f (zero size)")
+        return
+    fi
 
-        # --- non-zero size check ---
-        if ! test -s "$f"; then
-            echo -e "  ${RED}[EMPTY]${RESET}    $f"
-            FAILED_FILES+=("$f (zero size)")
-            continue
-        fi
-
-        # --- success: print filename + human-readable size ---
-        size_info=$(ls -lh "$f" | awk '{print $5}')
-        echo -e "  ${GREEN}[OK]${RESET}       $f  (${size_info})"
-        ls -lh "$f"
-    done
+    # 3. Print the filename and its size for confirmation
+    echo "  [OK]   $(ls -lh "$f")"
 }
 
-check_group "Video files (4 expected)" "${VIDEO_FILES[@]}"
-check_group "Frame images (4 expected)" "${FRAME_FILES[@]}"
+echo ""
+echo "=== Checking video files (4 required) ==="
+echo ""
+for f in "${VIDEO_FILES[@]}"; do
+    validate_file "$f"
+done
+
+echo ""
+echo "=== Checking frame images (4 required) ==="
+echo ""
+for f in "${FRAME_FILES[@]}"; do
+    validate_file "$f"
+done
 
 # ---------------------------------------------------------------------------
 # Final result
 # ---------------------------------------------------------------------------
 echo ""
 if [[ ${#FAILED_FILES[@]} -gt 0 ]]; then
-    echo -e "${RED}${BOLD}ARTIFACT VALIDATION FAILED${RESET}"
+    echo "ARTIFACT VALIDATION FAILED"
     echo ""
-    echo -e "${RED}The following file(s) did not pass validation:${RESET}"
+    echo "The following file(s) failed validation:"
     for entry in "${FAILED_FILES[@]}"; do
-        echo -e "  ${RED}•${RESET} $entry"
+        echo "  - $entry"
     done
-    echo ""
     exit 1
 fi
 
-echo -e "${GREEN}${BOLD}ARTIFACT VALIDATION PASSED${RESET}"
-echo ""
+echo "ARTIFACT VALIDATION PASSED"
 exit 0
