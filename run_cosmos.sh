@@ -15,6 +15,7 @@ docker run --rm \
   --device=/dev/kfd \
   --device=/dev/dri \
   --group-add video \
+  --group-add render \
   --security-opt seccomp=unconfined \
   --ipc=host \
   --shm-size 16G \

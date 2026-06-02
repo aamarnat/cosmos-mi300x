@@ -10,22 +10,57 @@ import types
 import datetime
 
 # ── Monkeypatch: MUST happen before any diffusers import ─────────────────────
-fake_module = types.ModuleType("cosmos_guardrail")
+# diffusers/utils/import_utils.py (line 226) calls _is_package_available() at
+# MODULE LOAD TIME.  _is_package_available() does two things:
+#   1. importlib.util.find_spec("cosmos_guardrail")  — needs __spec__ != None
+#   2. importlib_metadata.version("cosmos_guardrail") — needs a registered dist
+# We satisfy both by:
+#   a) injecting a fake sys.modules entry with a proper __spec__, AND
+#   b) monkey-patching importlib.metadata.version (aliased as importlib_metadata
+#      by diffusers) to return a fake version string for cosmos_guardrail.
+import importlib.util
+import importlib.metadata as _importlib_metadata
 
+# Save original version() so we only intercept cosmos_guardrail
+_orig_metadata_version = _importlib_metadata.version
+
+def _patched_metadata_version(pkg_name):
+    if pkg_name == "cosmos_guardrail":
+        return "0.0.0+noop"
+    return _orig_metadata_version(pkg_name)
+
+_importlib_metadata.version = _patched_metadata_version
+
+# diffusers imports importlib_metadata (the backport package) separately.
+# Patch it too so the aliased import inside import_utils sees the same behaviour.
+try:
+    import importlib_metadata as _importlib_metadata_backport
+    _orig_backport_version = _importlib_metadata_backport.version
+    def _patched_backport_version(pkg_name):
+        if pkg_name == "cosmos_guardrail":
+            return "0.0.0+noop"
+        return _orig_backport_version(pkg_name)
+    _importlib_metadata_backport.version = _patched_backport_version
+except ImportError:
+    pass  # backport not installed; stdlib importlib.metadata is used directly
+
+# Inject a fake cosmos_guardrail module with a proper __spec__ so that
+# importlib.util.find_spec("cosmos_guardrail") returns non-None.
 class NoOpSafetyChecker:
     def __init__(self, *args, **kwargs): pass
+    def to(self, *args, **kwargs): return self          # called by pipeline with device
     def forward(self, *args, **kwargs): return args[0] if args else None
     def check_text_safety(self, *args, **kwargs): return True
-    def check_video_safety(self, *args, **kwargs): return True
+    # check_video_safety receives a single (T, H, W, C) uint8 numpy array and must
+    # return it unmodified so that the pipeline can stack the per-video arrays.
+    def check_video_safety(self, video, *args, **kwargs): return video
 
+fake_module = types.ModuleType("cosmos_guardrail")
+fake_module.__spec__ = importlib.util.spec_from_loader("cosmos_guardrail", loader=None)
 fake_module.CosmosSafetyChecker = NoOpSafetyChecker
 sys.modules["cosmos_guardrail"] = fake_module
 
-# Now import diffusers internals and patch the live reference too
-import diffusers.pipelines.cosmos.cosmos_guardrail as cg_module
-cg_module.CosmosSafetyChecker = NoOpSafetyChecker
-
-# Only NOW import the pipeline class
+# Only NOW import the pipeline class (diffusers 0.39 dev: no cosmos_guardrail submodule)
 from diffusers import Cosmos2_5_PredictBasePipeline
 
 # ── Third-party imports (after monkeypatch) ───────────────────────────────────
