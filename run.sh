@@ -2,7 +2,7 @@
 set -euo pipefail
 
 RENDER_GID=$(getent group render | cut -d: -f3 || echo 109)
-VIDEO_GID=$(getent group video | cut -d: -f4 || echo 44)
+VIDEO_GID=$(getent group video | cut -d: -f3 || echo 44)
 
 docker run --rm -it \
   --device=/dev/kfd \
@@ -18,5 +18,5 @@ docker run --rm -it \
   -e GPU_MAX_HW_QUEUES=8 \
   -e HF_TOKEN="${HF_TOKEN:-}" \
   --shm-size=16g \
-  cosmos3-mi300x:latest \
+  cosmos3-mi300x:1.0.0 \
   "$@"
