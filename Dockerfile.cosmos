@@ -1,8 +1,21 @@
-FROM rocm/pytorch:rocm7.2.2_ubuntu24.04_py3.12_pytorch_release_2.10.0
+FROM rocm/pytorch-training:v26.1
 
 ENV PYTORCH_ROCM_ARCH=gfx942
 ENV HSA_OVERRIDE_GFX_VERSION=9.4.2
+ENV ROCM_VERSION=7.1.0
+ENV HIP_VISIBLE_DEVICES=0
 
-RUN pip install diffusers>=0.37.0 transformers>=4.48.0 accelerate safetensors "imageio[ffmpeg]" pillow sentencepiece protobuf huggingface_hub
+# Install diffusers from git (required for Cosmos2_5_PredictBasePipeline which is
+# not yet on PyPI), plus all other runtime dependencies.
+RUN pip install --no-cache-dir \
+        git+https://github.com/huggingface/diffusers \
+        "transformers>=4.48.0" \
+        accelerate \
+        safetensors \
+        "imageio[ffmpeg]" \
+        pillow \
+        sentencepiece \
+        protobuf \
+        huggingface_hub
 
 WORKDIR /workspace
