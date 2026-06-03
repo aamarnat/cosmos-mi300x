@@ -261,13 +261,19 @@ def main():
     # -----------------------------------------------------------------------
     print(f'\n[Phase 3] Generating {args.num_frames} frames with {args.steps} steps…')
 
-    step_times: list[float] = []
-    _step_wall_prev: list[float] = [time.perf_counter()]
+    # Per-step GPU timing using torch.cuda.Event (the primary timing mechanism).
+    # We record a CUDA event at the boundary between each denoising step.
+    # After inference, we compute elapsed_time between consecutive events to
+    # get accurate per-step GPU durations that properly account for async
+    # GPU execution.  Wall-clock times are NOT used for per-step measurement
+    # because perf_counter() doesn't synchronize with the GPU command queue.
+    step_times: list[float] = []  # filled after inference from GPU events
+    _step_events: list[torch.cuda.Event] = []  # boundary events: N+1 events for N steps
 
     def _step_callback(pipe_obj, step_idx, timestep, callback_kwargs):
-        now = time.perf_counter()
-        step_times.append(now - _step_wall_prev[0])
-        _step_wall_prev[0] = now
+        evt = torch.cuda.Event(enable_timing=True)
+        evt.record()
+        _step_events.append(evt)
         return callback_kwargs
 
     generator = torch.Generator(device='cuda').manual_seed(args.seed)
@@ -284,7 +290,9 @@ def main():
     )
 
     with Timer() as t_denoise:
-        _step_wall_prev[0] = time.perf_counter()  # reset after sync
+        # Record a start-of-denoising GPU event so we can time the first step
+        _evt_denoise_start = torch.cuda.Event(enable_timing=True)
+        _evt_denoise_start.record()
         with ROCM_SDP_CONTEXT:
             try:
                 output = pipe(**call_kwargs, flow_shift=10.0)
@@ -292,6 +300,13 @@ def main():
                 # flow_shift unsupported in this diffusers version
                 print('  Note: flow_shift not supported — retrying without it.')
                 output = pipe(**call_kwargs)
+
+    # Compute per-step times from GPU events (all events already synchronized
+    # by the Timer.__exit__ torch.cuda.synchronize() call above).
+    all_step_events = [_evt_denoise_start] + _step_events
+    for i in range(len(all_step_events) - 1):
+        elapsed_ms = all_step_events[i].elapsed_time(all_step_events[i + 1])
+        step_times.append(elapsed_ms / 1000.0)  # convert ms → seconds
 
     print(f'  Denoise: {t_denoise.wall_seconds:.2f}s (wall)'
           + (f'  {t_denoise.gpu_ms:.1f}ms (GPU)' if t_denoise.gpu_ms is not None else ''))
