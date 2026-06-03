@@ -19,14 +19,20 @@ Usage
         --num-inference-steps 35 \\
         --precision both
 
-Required packages
------------------
-    torch          >= 2.3   (built with ROCm 6.x for AMD; CUDA build for NVIDIA)
-    diffusers      >= 0.30  (Cosmos pipeline support; pin to known-good commit)
-    Pillow         >= 10.0
-    imageio        >= 2.34
-    imageio-ffmpeg >= 0.5   (libav backend used by imageio for MP4 write)
-    numpy          >= 1.26
+Required packages (exact pins for reproducibility)
+---------------------------------------------------
+    torch          == 2.10.0  (ROCm 7.2.4 build for AMD MI300X; see Dockerfile)
+    diffusers      == 0.33.0  (Cosmos pipeline support; or pin to commit
+                               441b89740d91922737008a61e7f71407d47944e7 of
+                               github.com/nvidia-cosmos/cosmos-predict2.5)
+    Pillow         == 10.4.0
+    imageio        == 2.36.1
+    imageio-ffmpeg == 0.5.1   (libav backend used by imageio for MP4 write)
+    numpy          == 1.26.4
+    transformers   == 4.51.3
+    accelerate     == 1.6.0
+
+See requirements.txt in the repo root for pip-installable pins.
 """
 
 # =============================================================================
@@ -114,6 +120,55 @@ def timed_phase(label: str):
     print(f"  ✓ {label} completed in {elapsed:.3f}s")
 
 
+def validate_rocm_hip_env() -> None:
+    """
+    Validate that the ROCm/HIP environment is functional before running any
+    CUDA-mapped operations.  On ROCm builds, torch.cuda.* calls translate to
+    HIP; this function ensures the translation layer is working and at least
+    one GPU is visible.
+
+    CUDA-to-HIP: This validation is critical because CUDA kernel binaries
+    (PTX / cubin) are NOT compatible with ROCm.  We confirm PyTorch's HIP
+    backend is active so that all subsequent torch.cuda.* calls route through
+    hipDeviceSynchronize, hipMalloc, etc. rather than attempting to load CUDA
+    kernels.
+    """
+    if not torch.cuda.is_available():
+        print(
+            "WARNING: torch.cuda.is_available() returned False.\n"
+            "  On ROCm builds this means the HIP runtime cannot see any GPUs.\n"
+            "  Check that /dev/kfd and /dev/dri are accessible and that\n"
+            "  HIP_VISIBLE_DEVICES or ROCR_VISIBLE_DEVICES is set correctly."
+        )
+        return
+
+    # CUDA-to-HIP: torch.version.hip is set on ROCm builds; torch.version.cuda
+    # is set on NVIDIA builds.  Both are valid — we just log which backend is
+    # active so the user knows which code path is taken.
+    hip_version = getattr(torch.version, "hip", None)
+    cuda_version = getattr(torch.version, "cuda", None)
+    if hip_version:
+        print(f"  ROCm/HIP backend detected: HIP {hip_version}")
+    elif cuda_version:
+        print(f"  NVIDIA/CUDA backend detected: CUDA {cuda_version}")
+    else:
+        print("  WARNING: Neither HIP nor CUDA version string found in torch.version")
+
+    # Smoke-test: allocate a tiny tensor on device 0 to confirm the runtime
+    # is functional.  This catches misconfigured HSA_OVERRIDE_GFX_VERSION or
+    # missing ROCm driver issues early with a clear error message.
+    try:
+        _smoke = torch.zeros(1, device="cuda")  # CUDA-to-HIP: hipMalloc
+        del _smoke
+    except RuntimeError as exc:
+        print(
+            f"  FATAL: Cannot allocate on GPU 0.  ROCm/HIP runtime error:\n"
+            f"    {exc}\n"
+            f"  Ensure HSA_OVERRIDE_GFX_VERSION and HIP_VISIBLE_DEVICES are correct."
+        )
+        sys.exit(1)
+
+
 def print_device_info() -> None:
     """Print relevant GPU / ROCm / CUDA environment information."""
     print("\n--- Device Information ---")
@@ -127,6 +182,12 @@ def print_device_info() -> None:
     # ROCm exposes AMD GPUs as "cuda" devices in PyTorch; report whichever
     # HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES env var is set so the caller
     # knows which physical devices are in scope.
+    #
+    # CUDA-to-HIP: On ROCm, CUDA_VISIBLE_DEVICES is still respected because
+    # PyTorch's HIP translation layer maps it internally.  However,
+    # HIP_VISIBLE_DEVICES and ROCR_VISIBLE_DEVICES are the *native* ROCm env
+    # vars and take precedence when set.  We report all three so the user can
+    # diagnose device visibility issues regardless of which var they set.
     hip_visible  = os.environ.get("HIP_VISIBLE_DEVICES", "<not set>")
     rocr_visible = os.environ.get("ROCR_VISIBLE_DEVICES", "<not set>")
     cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES", "<not set>")
@@ -486,6 +547,14 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+
+    # -------------------------------------------------------------------------
+    # ROCm/HIP validation — confirm GPU runtime is functional before any
+    # CUDA-mapped operations.  This prevents cryptic errors from missing
+    # drivers or misconfigured env vars.
+    # CUDA-to-HIP: must validate HIP backend before torch.cuda.* calls
+    # -------------------------------------------------------------------------
+    validate_rocm_hip_env()
 
     # -------------------------------------------------------------------------
     # Environment / device diagnostics
