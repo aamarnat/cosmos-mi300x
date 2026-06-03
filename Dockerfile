@@ -11,26 +11,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Python dependencies
+# Python dependencies — pinned for reproducibility
 # NOTE: do NOT install flash_attn — diffusers path uses SDPA natively (T001 confirmed)
 # NOTE: do NOT install bitsandbytes — not needed for fp16/bf16 inference
 RUN pip install --no-cache-dir \
-    "diffusers>=0.31.0" \
-    "transformers>=4.45.0" \
-    "accelerate>=0.33.0" \
-    "huggingface_hub[cli]>=0.24.0" \
-    "imageio[ffmpeg]>=2.34.0" \
-    "imageio-ffmpeg>=0.5.1" \
-    "Pillow>=10.0.0" \
-    "opencv-python-headless>=4.9.0.80" \
-    "numpy>=1.26.0" \
-    "scipy>=1.13.0" \
-    "einops>=0.8.0" \
-    "safetensors>=0.4.3" \
-    "sentencepiece>=0.2.0" \
-    "tokenizers>=0.19.0" \
-    "pytest>=8.0.0" \
-    "tqdm>=4.66.0"
+    "diffusers==0.31.0" \
+    "transformers==4.45.0" \
+    "accelerate==0.33.0" \
+    "huggingface_hub[cli]==0.24.0" \
+    "imageio[ffmpeg]==2.34.0" \
+    "imageio-ffmpeg==0.5.1" \
+    "Pillow==10.0.0" \
+    "opencv-python-headless==4.9.0.80" \
+    "numpy==1.26.0" \
+    "scipy==1.13.0" \
+    "einops==0.8.0" \
+    "safetensors==0.4.3" \
+    "sentencepiece==0.2.0" \
+    "tokenizers==0.19.0" \
+    "pytest==8.0.0" \
+    "tqdm==4.66.0"
 
 # GPU passthrough validation script (team rule: must validate ROCm/GPU inside container)
 # This script is run at container startup when VALIDATE_GPU=1, or manually via ./validate_gpu.sh
