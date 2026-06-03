@@ -1,33 +1,33 @@
-[17:43:06] ============================================================
-[17:43:06] Cosmos ROCm Inference Benchmark
-[17:43:06] ============================================================
-[17:43:06] Python   : 3.12.3
-[17:43:06] PyTorch  : 2.10.0+rocm7.2.4.git3d3aa833
-[17:43:06] ROCm/HIP : 7.2.53211
-[17:43:06] CUDA avail: True
-[17:43:06] GPU count : 1
-[17:43:06] 
-[17:43:06] Device: cuda:0
-[17:43:06] Dtype: torch.float16
-[17:43:06] Latent shape: (B=1, C=16, T=13, H=60, W=104)
-[17:43:06] Sequence length (T×H×W): 81,120
-[17:43:06] Denoising steps: 50
-[17:43:06] GPU: AMD Instinct MI300X
-[17:43:06] Total VRAM: 192.0 GiB
-[17:43:06] Allocating benchmark tensors on device…
-[17:43:06] Tensor allocation: 270.6 ms
-[17:43:06] Running warm-up (3 steps)…
-[17:43:07] Warm-up complete.
-[17:43:07] Starting 50-step timed benchmark…
-[17:43:09]   step   1/50  latency=1192.5 ms
-[17:43:09]   step  11/50  latency=87.1 ms
-[17:43:10]   step  21/50  latency=86.8 ms
-[17:43:11]   step  31/50  latency=87.4 ms
-[17:43:12]   step  41/50  latency=87.6 ms
-[17:43:13]   step  50/50  latency=86.7 ms
-[17:43:13] --- Benchmark Results ---
-[17:43:13] Total wall-clock time : 5.45 s
-[17:43:13] Mean step latency     : 108.9 ms
-[17:43:13] P50 step latency      : 86.9 ms
-[17:43:13] P95 step latency      : 87.7 ms
-[17:43:13] Peak VRAM             : 2472.0 MiB
+[17:47:39] ============================================================
+[17:47:39] Cosmos ROCm Inference Benchmark
+[17:47:39] ============================================================
+[17:47:39] Python   : 3.12.3
+[17:47:39] PyTorch  : 2.10.0+rocm7.2.4.git3d3aa833
+[17:47:39] ROCm/HIP : 7.2.53211
+[17:47:39] CUDA avail: True
+[17:47:39] GPU count : 1
+[17:47:39] 
+[17:47:39] Device: cuda:0
+[17:47:39] Dtype: torch.float16
+[17:47:39] Latent shape: (B=1, C=16, T=13, H=60, W=104)
+[17:47:39] Sequence length (T×H×W): 81,120
+[17:47:39] Denoising steps: 50
+[17:47:39] GPU: AMD Instinct MI300X
+[17:47:39] Total VRAM: 192.0 GiB
+[17:47:39] Allocating benchmark tensors on device…
+[17:47:39] Tensor allocation: 269.6 ms
+[17:47:39] Running warm-up (3 steps)…
+[17:47:40] Warm-up complete.
+[17:47:40] Starting 50-step timed benchmark…
+[17:47:41]   step   1/50  latency=1181.9 ms
+[17:47:42]   step  11/50  latency=86.0 ms
+[17:47:43]   step  21/50  latency=87.7 ms
+[17:47:44]   step  31/50  latency=87.3 ms
+[17:47:45]   step  41/50  latency=87.3 ms
+[17:47:46]   step  50/50  latency=87.1 ms
+[17:47:46] --- Benchmark Results ---
+[17:47:46] Total wall-clock time : 5.43 s
+[17:47:46] Mean step latency     : 108.7 ms
+[17:47:46] P50 step latency      : 86.8 ms
+[17:47:46] P95 step latency      : 87.7 ms
+[17:47:46] Peak VRAM             : 2472.0 MiB
