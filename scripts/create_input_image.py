@@ -62,10 +62,12 @@ def create_ball_on_table(
     print(f"Table surface: {time.time() - t0:.3f}s")
 
     # -- table edge highlight ------------------------------------------------
+    t0 = time.time()
     draw.rectangle(
         [(0, mid_y - 2), (width, mid_y + 2)],
         fill=(160, 110, 60),
     )
+    print(f"Table edge highlight: {time.time() - t0:.3f}s")
 
     # -- ball shadow ---------------------------------------------------------
     t0 = time.time()
@@ -123,6 +125,11 @@ def create_ball_on_table(
     # -- output validation ---------------------------------------------------
     assert img.size == (width, height), f"Unexpected image size: {img.size}"
     assert img.mode == "RGB", f"Unexpected image mode: {img.mode}"
+    extrema = img.getextrema()
+    for ch_idx, (lo, hi) in enumerate(extrema):
+        assert 0 <= lo and hi <= 255, (
+            f"Channel {ch_idx} pixel values out of range: min={lo}, max={hi}"
+        )
 
     # -- save ----------------------------------------------------------------
     t0 = time.time()
