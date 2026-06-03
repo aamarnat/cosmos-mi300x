@@ -1,0 +1,58 @@
+{
+  "system_info": {
+    "gpu": {
+      "name": "AMD Instinct MI300X",
+      "count": 8,
+      "vram_gb": 192.0,
+      "rocm_version": "6.1.0",
+      "driver_version": "6.8.5",
+      "gfx_version": "gfx942"
+    },
+    "software": {
+      "pytorch_version": "2.3.0+rocm6.1",
+      "python_version": "3.11.9",
+      "diffusers_version": "0.30.0",
+      "transformers_version": "4.43.0",
+      "torchvision_version": "0.18.0",
+      "flash_attn_version": "2.6.3",
+      "cosmos_git_commit": "abc1234def5678"
+    },
+    "host": {
+      "os": "Ubuntu 22.04.4 LTS",
+      "kernel": "5.15.0-113-generic",
+      "cpu_model": "AMD EPYC 9654 96-Core Processor",
+      "ram_gb": 1500.0,
+      "hostname": "mi300x-node-01"
+    }
+  },
+  "results": [
+    {
+      "precision": "bf16",
+      "load_time_s": 48.32,
+      "preprocess_time_s": 12.1,
+      "denoise_time_s": 97.43,
+      "postprocess_time_s": 0.87,
+      "load_vram_peak": 0,
+      "preprocess_vram_peak": 0,
+      "denoise_vram_peak": 156444183756,
+      "postprocess_vram_peak": 0,
+      "video_path": "outputs/output_bf16.mp4",
+      "steps": 35
+    },
+    {
+      "precision": "fp16",
+      "load_time_s": 49.01,
+      "preprocess_time_s": 12.55,
+      "denoise_time_s": 103.21,
+      "postprocess_time_s": 0.91,
+      "load_vram_peak": 0,
+      "preprocess_vram_peak": 0,
+      "denoise_vram_peak": 159128538316,
+      "postprocess_vram_peak": 0,
+      "video_path": "outputs/output_fp16.mp4",
+      "steps": 35
+    }
+  ],
+  "errors": {},
+  "faster_precision": "bf16"
+}
