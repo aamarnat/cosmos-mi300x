@@ -284,6 +284,7 @@ def main():
     )
 
     with Timer() as t_denoise:
+        _step_wall_prev[0] = time.perf_counter()  # reset after sync
         with ROCM_SDP_CONTEXT:
             try:
                 output = pipe(**call_kwargs, flow_shift=10.0)
