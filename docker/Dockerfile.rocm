@@ -1,5 +1,9 @@
 # =============================================================================
-# Stage 1: base — ROCm + PyTorch base with system dependencies
+# Dockerfile.rocm — ROCm multi-stage build for Cosmos
+# =============================================================================
+
+# =============================================================================
+# Stage 1: base — System packages and ROCm environment
 # =============================================================================
 FROM rocm/pytorch:rocm6.2_ubuntu22.04_py3.10_pytorch_release_2.5.1 AS base
 
@@ -38,7 +42,7 @@ ENV ROCM_HOME=/opt/rocm \
     PYTHONUNBUFFERED=1
 
 # =============================================================================
-# Stage 2: python-deps — Python package installation
+# Stage 2: python-deps — Python packages
 # =============================================================================
 FROM base AS python-deps
 
@@ -68,25 +72,22 @@ RUN pip install --no-cache-dir \
     click==8.1.7
 
 # =============================================================================
-# Stage 3: cosmos-setup — Copy project files
+# Stage 3: cosmos-setup — Application code
 # =============================================================================
 FROM python-deps AS cosmos-setup
 
 WORKDIR /workspace
-
 COPY cosmos_rocm/ ./cosmos_rocm/
 COPY scripts/ ./scripts/
 COPY assets/ ./assets/
-
 ENV PYTHONPATH=/workspace:$PYTHONPATH
 
 # =============================================================================
-# Stage 4: final — Entrypoint configuration
+# Stage 4: final — Entrypoint
 # =============================================================================
 FROM cosmos-setup AS final
 
 COPY docker/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
-
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["bash"]
