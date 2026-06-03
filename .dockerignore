@@ -1,0 +1,8 @@
+output/
+models/
+*.mp4
+*.png
+__pycache__/
+*.pyc
+.git/
+hf_cache/
