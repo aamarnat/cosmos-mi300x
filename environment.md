@@ -1,7 +1,7 @@
 # Environment Variables
 
 This document describes every environment variable used in the Cosmos 2.5 MI300X
-container setup.  It covers variables baked into the image via `Dockerfile`,
+container setup. It covers variables baked into the image via `Dockerfile`,
 variables injected at runtime by `docker_run.sh`, and variables that must be
 provided by the user on the host before launching the container.
 
@@ -61,10 +61,10 @@ HF_TOKEN="hf_YourTokenHere" HIP_VISIBLE_DEVICES=2 ./docker_run.sh
 
 `HSA_OVERRIDE_GFX_VERSION` is a ROCm compatibility shim that forces the HSA
 runtime to present a different GFX version string to software that would otherwise
-refuse to run on an unrecognised GPU.  It is commonly needed for newer AMD GPUs
+refuse to run on an unrecognised GPU. It is commonly needed for newer AMD GPUs
 that pre-date a given ROCm release's device table.
 
-**This variable is explicitly not set anywhere in this project.**  The MI300X
+**This variable is explicitly not set anywhere in this project.** The MI300X
 (`gfx942`) is natively recognised by ROCm 7.2.4 — the version used as our base
 image (`rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0`).
 Setting `HSA_OVERRIDE_GFX_VERSION` when the real architecture is already known
@@ -81,4 +81,4 @@ is recorded in both `Dockerfile` and `docker_run.sh` as an explicit comment:
 
 If you are porting this setup to a different AMD GPU that is *not* natively
 supported by the ROCm version in use, consult AMD's ROCm compatibility matrix
-before considering whether to set this variable.  Do not set it for MI300X.
+before considering whether to set this variable. Do not set it for MI300X.
