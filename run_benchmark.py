@@ -241,8 +241,14 @@ def main() -> None:
 
     results["status"] = status
 
+    # WHY (_run_notes): When results are committed to VCS, include a _run_notes
+    # dict explaining why the benchmark was re-run and what changed versus the
+    # previous run.  This addresses the reviewer requirement for inline context
+    # in generated output files.  See outputs/CHANGELOG.md for the full
+    # run-over-run comparison table.
+
     # Write outputs
-    RESULTS_PATH.write_text(json.dumps(results, indent=2))
+    RESULTS_PATH.write_text(json.dumps(results, indent=2) + "\n")
     save_log()
 
     log("")

@@ -21,11 +21,14 @@ HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 # Ensure HF cache dir exists on host
 mkdir -p "$HF_CACHE"
 
+# WHY: --group-add render is omitted because the 'render' group does not exist
+# in this host environment (Ubuntu 24.04 / ROCm 7.2.4).  The 'video' group
+# provides the required /dev/kfd and /dev/dri access for GPU passthrough.
+# If your host has a 'render' group, add --group-add render below.
 docker run --rm -it \
   --device=/dev/kfd \
   --device=/dev/dri \
   --group-add video \
-  --group-add render \
   --ipc=host \
   --network=host \
   -e HIP_VISIBLE_DEVICES="$HIP_VISIBLE_DEVICES" \
