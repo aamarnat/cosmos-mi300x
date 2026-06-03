@@ -1,7 +1,7 @@
 services:
   cosmos-benchmark:
     build: .
-    image: cosmos-rocm:latest
+    image: cosmos-rocm:1.0.0
     devices:
       - /dev/kfd
       - /dev/dri
@@ -22,4 +22,4 @@ services:
       - TOKENIZERS_PARALLELISM=false
       - HF_TOKEN=${HF_TOKEN:-}
       - HF_HOME=/workspace/models/hf_cache
-    command: ["python", "/workspace/scripts/run_benchmark.sh"]
+    command: ["bash", "/workspace/scripts/run_benchmark.sh"]
