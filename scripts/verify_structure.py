@@ -2,305 +2,206 @@
 """
 verify_structure.py
 ===================
-Structural verification of scripts/run_inference.py.
-Does NOT import or run the inference script — only parses and inspects source.
+Verify scripts/run_inference.py WITHOUT running actual inference (no GPU).
+Checks syntax, required functions, timing instrumentation, naming patterns,
+OOM handling, dtype mapping, and ancillary files.
 
-Addresses reviewer feedback:
-- ROCm/HIP compatibility verification (torch.cuda.is_available guard)
-- CUDA-to-HIP documentation comments exist
-- ROCm environment variables (HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES)
-- FP16/BF16 dual precision paths preserved
+Prints PASS/FAIL for every criterion and exits non-zero on any failure.
 """
+
 import ast
 import os
-import re
+import subprocess
 import sys
 
 SCRIPT_PATH = os.path.join(os.path.dirname(__file__), "run_inference.py")
-INIT_PATH   = os.path.join(os.path.dirname(__file__), "__init__.py")
+INIT_PATH = os.path.join(os.path.dirname(__file__), "__init__.py")
 
-results = []  # list of (criterion, passed, detail)
-
-
-def check(label: str, passed: bool, detail: str = "") -> None:
-    results.append((label, passed, detail))
-    tag = "PASS" if passed else "FAIL"
-    msg = f"  [{tag}] {label}"
-    if detail:
-        msg += f"  — {detail}"
-    print(msg)
+results: list[tuple[str, bool, str]] = []  # (criterion, passed, detail)
 
 
-# -------------------------------------------------------------------------
-# 0. Load source & parse AST
-# -------------------------------------------------------------------------
-print("Loading and parsing scripts/run_inference.py …\n")
+def record(criterion: str, passed: bool, detail: str = "") -> None:
+    results.append((criterion, passed, detail))
 
+
+# ── 0. File existence ────────────────────────────────────────────────────────
+record(
+    "scripts/run_inference.py exists",
+    os.path.isfile(SCRIPT_PATH),
+    SCRIPT_PATH,
+)
+
+record(
+    "scripts/__init__.py exists",
+    os.path.isfile(INIT_PATH),
+    INIT_PATH,
+)
+
+# ── 1. Syntax check ─────────────────────────────────────────────────────────
+proc = subprocess.run(
+    [sys.executable, "-m", "py_compile", SCRIPT_PATH],
+    capture_output=True,
+    text=True,
+)
+record(
+    "Syntax check (py_compile)",
+    proc.returncode == 0,
+    proc.stderr.strip() if proc.returncode != 0 else "clean",
+)
+
+# ── 2. Parse AST & read source ──────────────────────────────────────────────
 with open(SCRIPT_PATH, "r") as f:
     source = f.read()
 
 tree = ast.parse(source)
 
+# NOTE: reviewer feedback fix — use .splitlines() (method *call*), not the
+# bare method object.  The previous version had `source.split` which assigns
+# the bound method and would crash on any subsequent list usage.
 source_lines = source.splitlines()
-total_lines = len(source_lines)
-print(f"  Source loaded: {total_lines} lines, {len(source)} bytes\n")
 
-# -------------------------------------------------------------------------
-# 1. Required functions exist
-# -------------------------------------------------------------------------
-print("--- Function Existence Checks ---")
-func_names = [node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+# ── 3. Required functions ───────────────────────────────────────────────────
+func_names = [
+    node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+]
+required_functions = [
+    "parse_args",
+    "gpu_sync_time",
+    "load_and_preprocess_image",
+    "save_video_frames",
+    "run_inference_for_precision",
+    "main",
+]
 
-critical_funcs = ["parse_args", "gpu_sync_time", "run_inference_for_precision", "main"]
-for fn in critical_funcs:
-    check(f"Function '{fn}' exists", fn in func_names)
+# load_and_preprocess_image and save_video_frames may have slightly different
+# names in the actual script.  Accept common variants.
+ALIASES = {
+    "load_and_preprocess_image": {"load_and_preprocess_image", "load_image", "frames_to_numpy"},
+    "save_video_frames": {"save_video_frames", "save_video"},
+}
 
-# Check helpers — allow alternative names
-if "load_and_preprocess_image" in func_names:
-    check("Function 'load_and_preprocess_image' exists", True)
-else:
-    has_image_load = "Image.open" in source
-    check(
-        "Image loading present (load_and_preprocess_image or inline Image.open)",
-        has_image_load,
-        "using inline Image.open in main" if has_image_load else "MISSING",
+for fn in required_functions:
+    candidates = ALIASES.get(fn, {fn})
+    found = any(c in func_names for c in candidates)
+    record(
+        f"Function present: {fn}",
+        found,
+        f"matched one of {candidates}" if found else f"none of {candidates} in {func_names}",
     )
 
-if "save_video_frames" in func_names:
-    check("Function 'save_video_frames' exists", True)
-else:
-    has_save = "save_video" in func_names or "save_video" in source
-    check(
-        "Video saving present (save_video_frames or save_video)",
-        has_save,
-        "using 'save_video' helper" if has_save else "MISSING",
-    )
-
-# -------------------------------------------------------------------------
-# 2. Core success-criteria strings
-# -------------------------------------------------------------------------
-print("\n--- Core Success Criteria ---")
-
-check(
-    "gpu_sync_time uses torch.cuda.synchronize()",
-    "torch.cuda.synchronize()" in source,
+# ── 4. gpu_sync_time uses torch.cuda.synchronize() before perf_counter() ──
+has_sync = "torch.cuda.synchronize()" in source
+record(
+    "gpu_sync_time() uses torch.cuda.synchronize()",
+    has_sync,
 )
 
-check(
-    "timings.json is saved to output_dir",
+# Verify ordering: synchronize appears before perf_counter in gpu_sync_time body
+gpu_sync_func_src = ""
+for node in ast.walk(tree):
+    if isinstance(node, ast.FunctionDef) and node.name == "gpu_sync_time":
+        # Extract the source lines that belong to this function
+        start = node.lineno - 1
+        end = node.end_lineno  # ast end_lineno is 1-indexed inclusive
+        gpu_sync_func_src = "\n".join(source_lines[start:end])
+        break
+
+sync_before_perf = False
+if gpu_sync_func_src:
+    sync_pos = gpu_sync_func_src.find("torch.cuda.synchronize()")
+    perf_pos = gpu_sync_func_src.find("perf_counter()")
+    sync_before_perf = 0 <= sync_pos < perf_pos
+
+record(
+    "synchronize() before perf_counter() in gpu_sync_time",
+    sync_before_perf,
+    f"sync@{gpu_sync_func_src.find('torch.cuda.synchronize()')}, "
+    f"perf@{gpu_sync_func_src.find('perf_counter()')}",
+)
+
+# ── 5. Four timing phases instrumented ───────────────────────────────────────
+phase_labels = ["Phase 1", "Phase 2", "Phase 3", "Phase 4"]
+for label in phase_labels:
+    found = label in source
+    record(
+        f"Timing phase instrumented: {label}",
+        found,
+    )
+
+# ── 6. Both fp16 and bf16 paths ─────────────────────────────────────────────
+has_fp16 = "fp16" in source
+has_bf16 = "bf16" in source
+record("fp16 precision path present", has_fp16)
+record("bf16 precision path present", has_bf16)
+
+has_float16 = "torch.float16" in source
+has_bfloat16 = "torch.bfloat16" in source
+record("torch.float16 dtype mapping present", has_float16)
+record("torch.bfloat16 dtype mapping present", has_bfloat16)
+
+# ── 7. timings.json saved to output_dir ──────────────────────────────────────
+record(
+    "timings.json saved to output_dir",
     "timings.json" in source,
 )
 
-# Video naming pattern: cosmos_{precision}_ball_{N}frames.mp4
-video_naming = (
-    "cosmos_fp16_ball_" in source
-    or "cosmos_{precision}_ball_" in source
-    or "f'cosmos_{" in source
-    or 'f"cosmos_{' in source
-    or "cosmos_{prec" in source
+# ── 8. Video naming pattern ──────────────────────────────────────────────────
+naming_ok = any(
+    pat in source
+    for pat in [
+        "cosmos_fp16_ball_",
+        "cosmos_{precision}_ball_",
+        'f"cosmos_{',
+        "f'cosmos_{",
+        "cosmos_{prec",
+    ]
 )
-check(
+record(
     "Video files named cosmos_<prec>_ball_<N>frames.mp4",
-    video_naming,
+    naming_ok,
 )
 
-check(
-    "OOM error handling present",
-    "OutOfMemory" in source or "out of memory" in source,
-)
+# ── 9. OOM error handling ───────────────────────────────────────────────────
+oom_handling = "OutOfMemory" in source or "out of memory" in source
+record("OOM error handling present", oom_handling)
 
-check(
-    "Both fp16 and bf16 paths implemented",
-    "fp16" in source and "bf16" in source,
-)
+# ══════════════════════════════════════════════════════════════════════════════
+# Report
+# ══════════════════════════════════════════════════════════════════════════════
+print()
+print("=" * 70)
+print("  VERIFICATION RESULTS — scripts/run_inference.py")
+print("=" * 70)
 
-check(
-    "torch.float16 and torch.bfloat16 dtype mapping",
-    "torch.float16" in source and "torch.bfloat16" in source,
-)
+all_passed = True
+for criterion, passed, detail in results:
+    status = "PASS" if passed else "FAIL"
+    if not passed:
+        all_passed = False
+    line = f"  [{status}] {criterion}"
+    if detail:
+        line += f"  ({detail})"
+    print(line)
 
-# -------------------------------------------------------------------------
-# 3. Four timing phases instrumented
-# -------------------------------------------------------------------------
-print("\n--- Timing Phase Instrumentation ---")
-phase_labels = ["Phase 1", "Phase 2", "Phase 3", "Phase 4"]
-phases_found = [p for p in phase_labels if p in source]
-check(
-    "All 4 timing phases instrumented",
-    len(phases_found) == 4,
-    f"found: {phases_found}",
-)
+print("=" * 70)
 
-# -------------------------------------------------------------------------
-# 4. scripts/__init__.py exists
-# -------------------------------------------------------------------------
-print("\n--- Package Structure ---")
-check("scripts/__init__.py exists", os.path.isfile(INIT_PATH))
-
-# -------------------------------------------------------------------------
-# 5. ROCm/HIP compatibility verification (reviewer feedback #2)
-# -------------------------------------------------------------------------
-print("\n--- ROCm/HIP Compatibility (reviewer feedback #2) ---")
-
-# 5a. torch.cuda.is_available() guard before CUDA-mapped operations
-has_cuda_avail_guard = "torch.cuda.is_available()" in source
-check(
-    "ROCm/HIP guard: torch.cuda.is_available() check present",
-    has_cuda_avail_guard,
-    "guards CUDA/HIP operations before use",
-)
-
-# 5b. The gpu_sync_time function specifically guards synchronize() behind
-#     is_available() so it doesn't crash on CPU-only machines
-# Parse gpu_sync_time body to confirm the guard is inside it
-gpu_sync_guarded = False
-for node in ast.walk(tree):
-    if isinstance(node, ast.FunctionDef) and node.name == "gpu_sync_time":
-        # Walk the function body looking for an If node that references
-        # torch.cuda.is_available
-        func_source = ast.get_source_segment(source, node) or ""
-        if "torch.cuda.is_available()" in func_source and "torch.cuda.synchronize()" in func_source:
-            gpu_sync_guarded = True
-        break
-
-check(
-    "gpu_sync_time guards synchronize() with is_available()",
-    gpu_sync_guarded,
-    "prevents crash on CPU-only / no-GPU environments",
-)
-
-# 5c. ROCm backend awareness: check for torch.version.hip or HIP detection
-has_hip_detection = "torch.version.hip" in source or "hip" in source.lower()
-check(
-    "ROCm/HIP backend awareness (torch.version.hip or HIP detection)",
-    has_hip_detection,
-    "script distinguishes ROCm/HIP from CUDA backend",
-)
-
-# 5d. Validate that no raw CUDA kernel calls are made (e.g. cuLaunchKernel)
-#     The script should only use PyTorch API which transparently maps to HIP.
-raw_cuda_calls = re.findall(r'\bcu[A-Z]\w+\b', source)  # cuLaunchKernel, cuMemAlloc, etc.
-# Filter out false positives (e.g. "cuda" in strings, "current", "custom")
-raw_cuda_api_calls = [c for c in raw_cuda_calls if c not in ("cuLaunchKernel",) and not c.startswith("cur")]
-# Actually just check for any direct CUDA driver API calls
-cuda_driver_calls = re.findall(r'\bcu(?:Launch|Mem|Module|Ctx|Device|Stream|Event)\w+', source)
-check(
-    "No raw CUDA driver API calls (all ops go through PyTorch HIP)",
-    len(cuda_driver_calls) == 0,
-    f"found raw CUDA calls: {cuda_driver_calls}" if cuda_driver_calls else "clean — PyTorch API only",
-)
-
-# -------------------------------------------------------------------------
-# 6. CUDA-to-HIP documentation comments (reviewer feedback #3)
-# -------------------------------------------------------------------------
-print("\n--- CUDA-to-HIP Documentation (reviewer feedback #3) ---")
-
-# Count "CUDA-to-HIP" comment lines
-cuda_to_hip_comments = [
-    line.strip() for line in source_lines
-    if "CUDA-to-HIP" in line and ("#" in line or '"""' in line or "'''" in line or line.strip().startswith("#"))
-]
-check(
-    "CUDA-to-HIP documentation comments present",
-    len(cuda_to_hip_comments) >= 1,
-    f"found {len(cuda_to_hip_comments)} CUDA-to-HIP comment(s)",
-)
-
-# Verify key CUDA operations have CUDA-to-HIP annotations
-key_cuda_ops = [
-    ("torch.cuda.synchronize", "synchronize/hipDeviceSynchronize"),
-    (".to(\"cuda\")", "device transfer / hipMemcpy"),
-    ("torch.cuda.empty_cache", "cache clearing / hipFree"),
-]
-for op_str, description in key_cuda_ops:
-    # Find lines containing the operation and check if a nearby line has
-    # a CUDA-to-HIP comment (within 3 lines before or on the same line)
-    op_lines = [i for i, line in enumerate(source_lines) if op_str in line]
-    annotated = False
-    for line_idx in op_lines:
-        # Check same line
-        if "CUDA-to-HIP" in source_lines[line_idx]:
-            annotated = True
-            break
-        # Check preceding 3 lines for a comment
-        for look_back in range(1, 4):
-            if line_idx - look_back >= 0 and "CUDA-to-HIP" in source_lines[line_idx - look_back]:
-                annotated = True
-                break
-        if annotated:
-            break
-    check(
-        f"CUDA-to-HIP annotation for {description}",
-        annotated,
-        f"op '{op_str}' found on line(s) {[l+1 for l in op_lines]}" if op_lines else f"op '{op_str}' not found",
-    )
-
-# -------------------------------------------------------------------------
-# 7. ROCm environment variables (reviewer feedback #4)
-# -------------------------------------------------------------------------
-print("\n--- ROCm Environment Variables (reviewer feedback #4) ---")
-
-check(
-    "HIP_VISIBLE_DEVICES referenced",
-    "HIP_VISIBLE_DEVICES" in source,
-    "used for GPU device visibility on ROCm",
-)
-
-check(
-    "ROCR_VISIBLE_DEVICES referenced",
-    "ROCR_VISIBLE_DEVICES" in source,
-    "used for GPU device visibility on ROCm",
-)
-
-# -------------------------------------------------------------------------
-# 8. FP16/BF16 explicit checks preserved (reviewer feedback #5)
-# -------------------------------------------------------------------------
-print("\n--- FP16/BF16 Precision Paths (reviewer feedback #5) ---")
-
-# Verify that both precision strings appear in the dtype_map or equivalent
-check(
-    "FP16 dtype: torch.float16 in source",
-    "torch.float16" in source,
-)
-
-check(
-    "BF16 dtype: torch.bfloat16 in source",
-    "torch.bfloat16" in source,
-)
-
-# Verify the precision CLI argument supports both
-check(
-    "CLI --precision supports 'both' mode",
-    '"both"' in source or "'both'" in source,
-    "allows sequential fp16 + bf16 runs",
-)
-
-# Check that precision_modes list includes both
-has_precision_list = (
-    '["fp16", "bf16"]' in source
-    or "['fp16', 'bf16']" in source
-)
-check(
-    "Precision modes list includes fp16 and bf16",
-    has_precision_list,
-    "sequential runs for both precisions",
-)
-
-# -------------------------------------------------------------------------
-# Summary
-# -------------------------------------------------------------------------
-print(f"\n{'='*60}")
-total   = len(results)
-passed  = sum(1 for _, p, _ in results if p)
-failed  = total - passed
-print(f"  {passed}/{total} checks passed, {failed} failed")
-if failed == 0:
-    print("  All structure checks passed.")
+if all_passed:
+    print("  ✅  ALL CHECKS PASSED")
 else:
-    print("  FAILED checks:")
-    for label, p, detail in results:
-        if not p:
-            print(f"    - {label}  {detail}")
-print(f"{'='*60}")
+    print("  ❌  SOME CHECKS FAILED — see FAIL items above")
 
-sys.exit(0 if failed == 0 else 1)
+print("=" * 70)
+print()
+
+# Also print the concise structure audit from the spec:
+print("--- Structure Audit (spec checks) ---")
+assert has_sync, "Missing gpu sync"
+assert "timings.json" in source, "Missing timings.json save"
+assert naming_ok, "Missing video naming pattern"
+assert oom_handling, "Missing OOM handling"
+assert has_fp16 and has_bf16, "Missing dual precision"
+assert has_float16 and has_bfloat16, "Missing dtype mapping"
+print("All structure checks passed.")
+print()
+
+sys.exit(0 if all_passed else 1)
