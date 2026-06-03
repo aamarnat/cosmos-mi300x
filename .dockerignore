@@ -1,0 +1,13 @@
+.git
+__pycache__
+*.pyc
+*.pyo
+*.egg-info
+.pytest_cache
+outputs/
+*.mp4
+*.avi
+*.mov
+T001/
+T002/
+*.log
