@@ -5,7 +5,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: cosmos-rocm:latest
+    image: cosmos-rocm:0.1.0
     # AMD GPU access on ROCm
     devices:
       - /dev/kfd
@@ -19,9 +19,9 @@ services:
       - "./outputs:/workspace/outputs"
       - "./assets:/workspace/assets"
     environment:
-      - HIP_VISIBLE_DEVICES=0
-      - PYTORCH_ROCM_ARCH=gfx942
-      - TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1
+      - HIP_VISIBLE_DEVICES=0                        # replaces CUDA_VISIBLE_DEVICES for ROCm/HIP
+      - PYTORCH_ROCM_ARCH=gfx942                     # replaces TORCH_CUDA_ARCH_LIST; targets AMD Instinct MI300X
+      - TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1    # ROCm-specific: enables AOTriton experimental kernels (no CUDA equivalent)
       - TOKENIZERS_PARALLELISM=false
       - TRANSFORMERS_NO_ADVISORY_WARNINGS=1
       # Set HF cache inside container
