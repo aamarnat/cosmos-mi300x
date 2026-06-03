@@ -2,3 +2,11 @@
 __pycache__/
 *.py[cod]
 *$py.class
+
+# WHY: Binary video artifacts should not be committed to the repository.
+# They are large, non-diffable, and become stale immediately. Video outputs
+# from benchmark runs should be uploaded to CI artifact storage (e.g.,
+# GitHub Actions artifacts, S3, or Git LFS) instead. The benchmark script
+# (run_benchmark.py) does not produce .mp4 files — these were synthetic
+# placeholders added in error. See reviewer feedback on commit be8bf9f.
+outputs/*.mp4

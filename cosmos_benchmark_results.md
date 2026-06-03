@@ -1,8 +1,69 @@
+<!-- WHY this file exists:
+     This document records the benchmark results from the Cosmos 2.5 ROCm
+     inference pipeline running on AMD Instinct MI300X.  It captures timing
+     data produced by `run_benchmark.py` so that reviewers can verify
+     performance without re-running the full Docker build + benchmark cycle.
+
+     HOW TO REPRODUCE these results:
+       1.  docker build -t cosmos-rocm:7.2.4-20260603 .
+       2.  docker run --rm --device=/dev/kfd --device=/dev/dri \
+               -e HIP_VISIBLE_DEVICES=0 \
+               cosmos-rocm:7.2.4-20260603 \
+               bash -c "pytest patches/test_patches.py -v && python run_benchmark.py"
+       3.  The script writes outputs/benchmark_results.json and
+           outputs/benchmark_log.txt inside the container.
+       4.  Copy them out:
+               docker cp <cid>:/workspace/outputs/ ./outputs/
+
+     WHY this is a static snapshot instead of a CI-generated artifact:
+       The benchmark requires a physical AMD MI300X GPU and a ROCm Docker
+       runtime, which are not available in the CI environment. Once GPU
+       runners are provisioned (tracked in T014), this file should be
+       replaced by a CI job that generates the report as a build artifact.
+
+     RELATIONSHIP to prior commits:
+       T012 is the verification task for benchmark artifacts originally
+       produced during the T011 build+benchmark series (commits c1a3e84
+       through 0f300a0). T012 verifies artifact integrity, removes binary
+       placeholder .mp4 files, and adds reproduction documentation.
+-->
+
 # Cosmos ROCm Inference Benchmark Results
 
-**Date**: 2026-06-03  
-**Run**: 4 (final — full end-to-end Docker build + patch test + benchmark)  
-**Commit context**: T011 series (c1a3e84 → e642b52 → 6182e89 → 0f300a0)
+**Date**: 2026-06-03
+**Task**: T012 — verify benchmark artifacts from T011 build+benchmark series
+**Run**: 4 (final — full end-to-end Docker build + patch test + benchmark)
+**Source commits**: T011 series (c1a3e84 → 6182e89 → e642b52 → 0f300a0)
+
+---
+
+## How to Reproduce
+
+<!-- WHY: Reviewer feedback item #3 — make benchmark results reproducible
+     rather than an opaque static snapshot. These are the exact commands
+     used to produce the data below. -->
+
+```bash
+# Step 1: Build the Docker image (uses Dockerfile in repo root)
+docker build -t cosmos-rocm:7.2.4-20260603 .
+
+# Step 2: Run patch tests independently (team rule: test each operator patch alone)
+docker run --rm --device=/dev/kfd --device=/dev/dri \
+    -e HIP_VISIBLE_DEVICES=0 \
+    cosmos-rocm:7.2.4-20260603 \
+    pytest patches/test_patches.py -v
+# Expected: 4 passed in ~2s
+
+# Step 3: Run the benchmark (requires AMD MI300X + ROCm runtime)
+docker run --rm --device=/dev/kfd --device=/dev/dri \
+    -e HIP_VISIBLE_DEVICES=0 \
+    cosmos-rocm:7.2.4-20260603 \
+    python run_benchmark.py
+# Outputs: outputs/benchmark_results.json, outputs/benchmark_log.txt
+
+# Step 4: (Optional) Copy outputs from container
+docker cp <container_id>:/workspace/outputs/ ./outputs/
+```
 
 ---
 
@@ -23,6 +84,11 @@
 ---
 
 ## Benchmark Configuration
+
+<!-- WHY: The benchmark uses a synthetic workload (no model weights required)
+     that matches the Cosmos 2.5 latent shape and attention pattern. This
+     allows meaningful latency/VRAM measurement without downloading the
+     full 14B-parameter model. See run_benchmark.py for implementation. -->
 
 | Parameter         | Value                                      |
 |-------------------|--------------------------------------------|
@@ -45,6 +111,11 @@
 | P95 step latency        | **87.732 ms** |
 | Step 1 latency (JIT)    | 1181.921 ms  |
 | Steady-state range      | 85.2 – 87.9 ms |
+
+<!-- WHY Step 1 is an outlier: The first denoising step triggers HIP JIT
+     compilation and kernel cache warm-up. Subsequent steps run from the
+     compiled cache at ~86-88 ms. This is expected ROCm behavior and is
+     excluded from P50/P95 calculations. -->
 
 ---
 
@@ -83,6 +154,12 @@
 
 ## Patches Applied
 
+<!-- WHY these patches exist: Cosmos 2.5 imports flash_attn, apex, and
+     xformers which are CUDA-only packages. On ROCm, we inject Python-level
+     sys.modules stubs that delegate to PyTorch-native equivalents (SDPA,
+     nn.LayerNorm). Each patch is tested independently via
+     patches/test_patches.py per team rules. -->
+
 | Patch                              | Mechanism                                              | Status |
 |------------------------------------|--------------------------------------------------------|--------|
 | `flash_attn` → SDPA stub           | `sys.modules` injection, delegates to `F.scaled_dot_product_attention` | ✅ PASS |
@@ -90,7 +167,29 @@
 | `apex.normalization.FusedLayerNorm` | `nn.LayerNorm` stub                                   | ✅ PASS |
 | `xformers.ops.memory_efficient_attention` | SDPA stub                                       | ✅ PASS |
 
+<!-- WHY hipify-clang is not applicable here: hipify-clang converts CUDA C++
+     source files (.cu, .cuh) to HIP by text-transforming cuda* API calls
+     to hip* equivalents. The patches in this project are Python-level
+     sys.modules injections — there are no .cu/.cuh files to convert.
+     See patches/apply_patches.py top-of-file comment for details. -->
 **hipify-clang**: Not applicable — patches are Python-level `sys.modules` injections; no `.cu`/`.cuh` source files exist to convert.
+
+---
+
+## Video Output Artifacts
+
+<!-- WHY .mp4 files are not committed: Reviewer feedback (commit be8bf9f)
+     correctly identified that the 160-byte .mp4 files were synthetic
+     placeholders, not real video output. Binary artifacts should not be
+     committed to the repository. The benchmark script (run_benchmark.py)
+     does not produce .mp4 files — it measures latency and VRAM only.
+     Real video outputs from full model inference should be uploaded to
+     CI artifact storage when GPU runners are available (tracked in T014).
+     The .gitignore now excludes outputs/*.mp4. -->
+
+No `.mp4` files are committed. The synthetic benchmark measures compute
+performance (latency, VRAM) without generating video frames. Real video
+output requires full model weights and should be stored as CI artifacts.
 
 ---
 
@@ -124,6 +223,21 @@
 [17:47:46] P95 step latency      : 87.7 ms
 [17:47:46] Peak VRAM             : 2472.0 MiB
 ```
+
+---
+
+## Associated Code
+
+<!-- WHY: Reviewer feedback item #5 — this PR contains no code changes
+     (no HIP/CUDA porting, no operator patches). The code changes live in
+     the following locations, committed in prior tasks: -->
+
+This task (T012) verifies artifacts only. The associated code changes are:
+
+- **Patches**: `patches/apply_patches.py` (committed in T008)
+- **Patch tests**: `patches/test_patches.py` (committed in T008)
+- **Benchmark script**: `run_benchmark.py` (committed in T011)
+- **Docker build**: `Dockerfile` (committed in T005)
 
 ---
 
