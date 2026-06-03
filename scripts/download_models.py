@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Download Cosmos Predict2.5-14B model weights from Hugging Face Hub.
-
-This script uses the huggingface_hub library to download the model snapshot
-for nvidia/Cosmos-Predict2.5-14B (diffusers/base/post-trained revision),
-validates that the expected weight files are present, and reports wall-clock
-timing for each phase.
-"""
+"""Download HuggingFace model weights for Cosmos-Predict2.5-14B."""
 
 import argparse
 import os
@@ -18,32 +12,17 @@ REPO_ID = "nvidia/Cosmos-Predict2.5-14B"
 REVISION = "diffusers/base/post-trained"
 
 
-def download_model(model_dir: str, hf_token: str | None = None):
-    """Download the model snapshot and validate expected weight files.
-
-    Args:
-        model_dir: Local directory to store the downloaded model.
-        hf_token: Optional Hugging Face API token. Falls back to the
-            ``HF_TOKEN`` environment variable when not provided.
-
-    Returns:
-        The path returned by ``snapshot_download``.
-    """
+def download_model(model_dir: str, hf_token: str | None = None) -> str:
+    """Download model weights from HuggingFace and validate expected files."""
     os.makedirs(model_dir, exist_ok=True)
 
-    # Resolve HF token: explicit parameter > environment variable
-    token = hf_token if hf_token else os.environ.get("HF_TOKEN")
-
+    token = hf_token or os.environ.get("HF_TOKEN")
     if token:
         login(token=token)
     else:
-        print(
-            "WARNING: No HF token was found. Downloading gated models may fail."
-        )
+        print("WARNING: No HF token found. Downloading gated models may fail.")
 
-    # ------------------------------------------------------------------
-    # Phase 1: Download
-    # ------------------------------------------------------------------
+    # Phase 1 — Download
     t0 = time.time()
     download_path = snapshot_download(
         repo_id=REPO_ID,
@@ -54,27 +33,21 @@ def download_model(model_dir: str, hf_token: str | None = None):
     )
     print(f"[TIMING] Download completed in {time.time() - t0:.2f}s")
 
-    # ------------------------------------------------------------------
-    # Phase 2: Validation
-    # ------------------------------------------------------------------
+    # Phase 2 — Validation
     t1 = time.time()
-
     expected_files = [
         os.path.join(model_dir, "model_index.json"),
         os.path.join(model_dir, "transformer", "config.json"),
         os.path.join(model_dir, "vae", "config.json"),
     ]
-
     missing = [f for f in expected_files if not os.path.exists(f)]
-
     if missing:
         print("ERROR: The following expected model weight files are missing:")
-        for path in missing:
-            print(path)
+        for m in missing:
+            print(f"  - {m}")
         sys.exit(1)
     else:
-        print("Success: All expected weight files were found.")
-
+        print("All expected model weight files found.")
     print(f"[TIMING] Validation completed in {time.time() - t1:.2f}s")
 
     return download_path
@@ -82,19 +55,19 @@ def download_model(model_dir: str, hf_token: str | None = None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Download Cosmos Predict2.5-14B model weights from Hugging Face Hub."
+        description="Download Cosmos model weights from HuggingFace."
     )
     parser.add_argument(
         "--model-dir",
         type=str,
         default="/workspace/models/cosmos-predict2.5-14b",
-        help="Local directory to store the downloaded model weights.",
+        help="Directory to store downloaded model weights.",
     )
     parser.add_argument(
         "--hf-token",
         type=str,
         default=None,
-        help="Hugging Face API token for accessing gated models.",
+        help="HuggingFace API token for gated model access.",
     )
     args = parser.parse_args()
     download_model(args.model_dir, args.hf_token)
