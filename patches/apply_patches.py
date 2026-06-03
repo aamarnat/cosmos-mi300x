@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""patches/apply_patches.py — ROCm/HIP compatibility patch layer for Cosmos/Diffusers inference.
+"""ROCm/HIP compatibility shim layer using sys.modules injection.
 
-Strategy: sys.modules injection only — upstream Cosmos source files are NEVER modified.
-All compatibility shims live here and are applied before any Cosmos or Diffusers imports
-occur.  Each patch function documents the blocker it resolves (T001 reference) and includes
-an inline comment explaining WHY the change was made (team rule).
+This module provides a complete set of stub modules for flash_attn, apex, and
+xformers that are injected into sys.modules before any downstream imports occur.
+All stubs delegate to PyTorch-native equivalents (F.scaled_dot_product_attention,
+nn.LayerNorm) so that no upstream source files are modified.  On CUDA builds every
+patch function is a safe no-op.
 """
 
 # NOTE (team rule — hipify-clang): hipify-clang is not applicable here because we are
@@ -14,48 +15,29 @@ an inline comment explaining WHY the change was made (team rule).
 # creation is the correct approach for this layer.
 
 import sys
-import os
 import types
 import logging
+import functools
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-# ---------------------------------------------------------------------------
-# Module-level setup
-# ---------------------------------------------------------------------------
-
 logger = logging.getLogger(__name__)
 
-# IS_ROCM: True when running on AMD GPUs via the ROCm/HIP stack.
-# torch.version.hip is None on CUDA builds and a version string on ROCm builds.
-IS_ROCM: bool = hasattr(torch.version, "hip") and torch.version.hip is not None
+IS_ROCM = hasattr(torch.version, "hip") and torch.version.hip is not None
 
 
 # ---------------------------------------------------------------------------
-# 1. flash_attn stub
+# SECTION 2: patch_flash_attn
 # ---------------------------------------------------------------------------
 
 def patch_flash_attn() -> None:
-    """Inject a stub ``flash_attn`` package into sys.modules.
-
-    # WHY: Cosmos imports flash_attn directly. Diffusers uses SDPA natively, but
-    # the native Cosmos loader requires these symbols. SDPA provides equivalent
-    # functionality on ROCm.
-    """
+    """Inject a stub ``flash_attn`` package backed by SDPA into sys.modules."""
 
     if not IS_ROCM:
         logger.info("CUDA detected, skipping patch_flash_attn stub")
         return
-
-    # Guard: if a real (or previously stubbed) flash_attn is already present
-    # we leave it untouched so a genuine installation takes precedence.
-    if "flash_attn" in sys.modules:
-        logger.debug("flash_attn already in sys.modules — skipping stub injection")
-        return
-
-    logger.info("Injecting flash_attn stub backed by torch.nn.functional.scaled_dot_product_attention")
 
     # ------------------------------------------------------------------
     # Core attention helpers
@@ -70,37 +52,25 @@ def patch_flash_attn() -> None:
         causal: bool = False,
         **kwargs,
     ):
-        """Drop-in replacement for flash_attn.flash_attn_interface.flash_attn_func.
-
-        WHY: FlashAttention expects (batch, seqlen, nheads, headdim) layout
-        whereas torch SDPA expects (batch, nheads, seqlen, headdim).  We
-        transpose on the way in and on the way out so callers see the same
-        tensor shapes as with the real FlashAttention kernel.
-
-        Always provides a CUDA fallback path — F.scaled_dot_product_attention
-        dispatches to the best available kernel (FlashAttention, math, or
-        efficient) at runtime.
-        """
-        # (batch, seqlen, nheads, headdim) → (batch, nheads, seqlen, headdim)
+        # WHY: Cosmos imports flash_attn directly. SDPA provides equivalent functionality on ROCm.
+        # Transpose q, k, v from (B, S, H, D) -> (B, H, S, D)
         q = q.transpose(1, 2)
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        # scaled_dot_product_attention handles the scale internally when
-        # scale=None (uses 1/sqrt(headdim)), matching FlashAttention behaviour.
+        if softmax_scale is not None:
+            q = q * softmax_scale
+
         out = F.scaled_dot_product_attention(
             q, k, v,
             dropout_p=dropout_p,
-            scale=softmax_scale,
             is_causal=causal,
         )
 
-        # (batch, nheads, seqlen, headdim) → (batch, seqlen, nheads, headdim)
+        # Transpose out back from (B, H, S, D) -> (B, S, H, D)
         out = out.transpose(1, 2)
 
-        # Return (output, None) tuple for LSE compatibility — the real
-        # flash_attn_func returns (output, softmax_lse) but downstream Cosmos
-        # code only uses the first element.
+        # Return (output, None) — None is LSE placeholder
         return (out, None)
 
     def flash_attn_varlen_func(
@@ -116,65 +86,48 @@ def patch_flash_attn() -> None:
         causal: bool = False,
         **kwargs,
     ):
-        """Fallback for the variable-length (packed) FlashAttention variant.
-
-        WHY: flash_attn_varlen_func operates on packed (total_tokens, nheads,
-        headdim) tensors using cumulative sequence-length arrays.  Reproducing
-        the exact packed kernel on ROCm without FlashAttention is non-trivial;
-        for inference we unsqueeze a batch dimension, run SDPA, then squeeze
-        back.  This is correct for single-sequence and batched inference but
-        does NOT handle true variable-length packing — acceptable because the
-        Cosmos inference paths we target do not rely on packed sequences.
-        """
-        # q/k/v arrive as (total_tokens, nheads, headdim); add a batch dim.
-        q = q.unsqueeze(0).transpose(1, 2)   # (1, nheads, total_tokens, headdim)
+        # WHY: Variable-length flash attention fallback; unsqueeze to create batch dim for SDPA.
+        q = q.unsqueeze(0).transpose(1, 2)
         k = k.unsqueeze(0).transpose(1, 2)
         v = v.unsqueeze(0).transpose(1, 2)
+
+        if softmax_scale is not None:
+            q = q * softmax_scale
 
         out = F.scaled_dot_product_attention(
             q, k, v,
             dropout_p=dropout_p,
-            scale=softmax_scale,
             is_causal=causal,
         )
 
-        # Remove the batch dim and restore original shape.
         out = out.transpose(1, 2).squeeze(0)
 
-        # Return (output, None) tuple for LSE compatibility.
         return (out, None)
 
     # ------------------------------------------------------------------
-    # FlashSelfAttention nn.Module (used by some Cosmos sub-modules)
+    # FlashSelfAttention nn.Module
     # ------------------------------------------------------------------
 
     class FlashSelfAttention(nn.Module):
-        """Minimal FlashSelfAttention compatible with Cosmos module imports.
+        """Minimal FlashSelfAttention compatible with Cosmos module imports."""
 
-        WHY: Some Cosmos model files instantiate FlashSelfAttention from
-        flash_attn.modules.mha directly.  This stub subclasses nn.Module so
-        that parameter registration, device movement, and state-dict
-        serialisation all work transparently via PyTorch machinery.
-        """
-
-        def __init__(self, causal: bool = False, softmax_scale=None, **kwargs):
+        def __init__(self, causal: bool = False, softmax_scale=None, attention_dropout: float = 0.0):
             super().__init__()
             self.causal = causal
             self.softmax_scale = softmax_scale
-            # WHY store dropout_p: the real FlashSelfAttention applies dropout
-            # during training; we mirror that contract even though our backend
-            # (SDPA) handles the actual dropout.
-            self.dropout_p = kwargs.get("attention_dropout", 0.0)
+            self.attention_dropout = attention_dropout
 
-        def forward(self, qkv, **kwargs):
-            """Forward expects qkv of shape (batch, seqlen, 3, nheads, headdim)."""
-            # Unpack the interleaved q/k/v tensor — same layout as the real module.
-            q, k, v = qkv.unbind(dim=2)
+        def forward(self, qkv):
+            # qkv shape is (B, S, 3, H, D) — split along dim=2
+            q, k, v = torch.chunk(qkv, 3, dim=2)
+            q = q.squeeze(2)
+            k = k.squeeze(2)
+            v = v.squeeze(2)
             out, _ = flash_attn_func(
                 q, k, v,
-                dropout_p=self.dropout_p if self.training else 0.0,
+                dropout_p=self.attention_dropout,
                 softmax_scale=self.softmax_scale,
-                causal=kwargs.get("causal", self.causal),
+                causal=self.causal,
             )
             return out
 
@@ -182,262 +135,246 @@ def patch_flash_attn() -> None:
     # Build and register stub modules in sys.modules
     # ------------------------------------------------------------------
 
-    # Top-level flash_attn package
     flash_attn_mod = types.ModuleType("flash_attn")
     flash_attn_mod.__package__ = "flash_attn"
-    flash_attn_mod.__path__ = []  # mark as package so sub-imports resolve
+    flash_attn_mod.__path__ = []
 
-    # flash_attn.flash_attn_interface — primary public API used by Cosmos
     flash_attn_interface_mod = types.ModuleType("flash_attn.flash_attn_interface")
     flash_attn_interface_mod.flash_attn_func = flash_attn_func
     flash_attn_interface_mod.flash_attn_varlen_func = flash_attn_varlen_func
-    # Expose at top-level too for callers that do `from flash_attn import flash_attn_func`
-    flash_attn_mod.flash_attn_func = flash_attn_func
-    flash_attn_mod.flash_attn_varlen_func = flash_attn_varlen_func
-    flash_attn_mod.flash_attn_interface = flash_attn_interface_mod
 
-    # flash_attn.modules sub-package
     flash_attn_modules_mod = types.ModuleType("flash_attn.modules")
     flash_attn_modules_mod.__package__ = "flash_attn.modules"
     flash_attn_modules_mod.__path__ = []
 
-    # flash_attn.modules.mha — contains FlashSelfAttention
-    flash_attn_modules_mha_mod = types.ModuleType("flash_attn.modules.mha")
-    flash_attn_modules_mha_mod.FlashSelfAttention = FlashSelfAttention
-    flash_attn_modules_mod.mha = flash_attn_modules_mha_mod
+    flash_attn_mha_mod = types.ModuleType("flash_attn.modules.mha")
+    flash_attn_mha_mod.FlashSelfAttention = FlashSelfAttention
+
+    # Assign at top-level too for `from flash_attn import flash_attn_func`
+    flash_attn_mod.flash_attn_func = flash_attn_func
+    flash_attn_mod.flash_attn_varlen_func = flash_attn_varlen_func
+
+    # Set parent references
+    flash_attn_mod.flash_attn_interface = flash_attn_interface_mod
+    flash_attn_modules_mod.mha = flash_attn_mha_mod
     flash_attn_mod.modules = flash_attn_modules_mod
 
-    # Register all four sub-modules so any import form resolves correctly.
+    # Register all four in sys.modules
     sys.modules["flash_attn"] = flash_attn_mod
     sys.modules["flash_attn.flash_attn_interface"] = flash_attn_interface_mod
     sys.modules["flash_attn.modules"] = flash_attn_modules_mod
-    sys.modules["flash_attn.modules.mha"] = flash_attn_modules_mha_mod
+    sys.modules["flash_attn.modules.mha"] = flash_attn_mha_mod
 
-    logger.debug(
-        "flash_attn stub registered: flash_attn, flash_attn.flash_attn_interface, "
-        "flash_attn.modules, flash_attn.modules.mha"
-    )
+    logger.info("patch_flash_attn: registered flash_attn stubs backed by SDPA")
 
 
 # ---------------------------------------------------------------------------
-# 2. torch.cuda.amp.autocast patch — Blocker #3 from T001
+# SECTION 3: patch_torch_amp
 # ---------------------------------------------------------------------------
 
 def patch_torch_amp() -> None:
-    """Wrap torch.cuda.amp.autocast to ensure ROCm compatibility.
-
-    # WHY (Blocker #3 from T001): ROCm's HIP runtime intercepts device_type='cuda'
-    # in autocast, so we ensure the original autocast is called without modification.
-    # This wrapper exists as a safety net for any code that might try to use
-    # device_type='hip' explicitly.
-    """
+    """Wrap torch.cuda.amp.autocast to ensure ROCm compatibility."""
 
     if not IS_ROCM:
         logger.info("CUDA detected, skipping patch_torch_amp stub")
         return
 
-    logger.info("Patching torch.cuda.amp.autocast for ROCm compatibility")
+    # WHY (Blocker #3 from T001): ROCm's HIP runtime intercepts device_type='cuda'
+    # in autocast, so we ensure the original autocast is called without modification.
+    # This wrapper exists as a safety net for any code that might try to use
+    # device_type='hip' explicitly.
 
-    # Save reference to the original autocast before wrapping.
     _original_autocast = torch.cuda.amp.autocast
 
-    class _RocmSafeAutocast(_original_autocast):
-        """Thin subclass that normalises device_type for ROCm compatibility.
+    class RocmAutocastWrapper:
+        """Wraps torch.cuda.amp.autocast, normalising device_type for ROCm."""
 
-        WHY: On ROCm 'cuda' is aliased to 'hip' at the C++ level.  We pass it
-        through unchanged because PyTorch >= 2.0 on ROCm accepts 'cuda' as a
-        valid device_type alias.  The wrapper exists so we have a single
-        interception point if a future ROCm release changes this behaviour.
-        """
+        def __init__(self, *args, **kwargs):
+            # Replace device_type='hip' with 'cuda' before delegating
+            if "device_type" in kwargs and kwargs["device_type"] == "hip":
+                kwargs["device_type"] = "cuda"
+            self._inner = _original_autocast(*args, **kwargs)
 
-        def __init__(self, device_type: str = "cuda", **kwargs):
-            # WHY: ROCm's HIP runtime intercepts device_type='cuda' in autocast,
-            # so we ensure the original autocast is called without modification.
-            # If someone passes device_type='hip' explicitly, we normalise it
-            # back to 'cuda' since PyTorch's ROCm build expects 'cuda'.
-            if device_type == "hip":
-                device_type = "cuda"
-            super().__init__(device_type=device_type, **kwargs)
+        def __enter__(self):
+            return self._inner.__enter__()
 
-    # Replace in-place on the torch.cuda.amp namespace so all callers that
-    # imported torch.cuda.amp.autocast pick up the patched version.
-    torch.cuda.amp.autocast = _RocmSafeAutocast
-    logger.debug("torch.cuda.amp.autocast wrapped with _RocmSafeAutocast")
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            return self._inner.__exit__(exc_type, exc_val, exc_tb)
+
+    torch.cuda.amp.autocast = RocmAutocastWrapper
+
+    logger.info("patch_torch_amp: wrapped torch.cuda.amp.autocast with RocmAutocastWrapper")
 
 
 # ---------------------------------------------------------------------------
-# 3. apex stubs — Blocker #5 from T001
+# SECTION 4: patch_apex_stubs
 # ---------------------------------------------------------------------------
 
 def patch_apex_stubs() -> None:
-    """Stub ``apex`` and ``apex.normalization`` with PyTorch fallbacks.
+    """Stub ``apex`` and ``apex.normalization`` with PyTorch fallbacks."""
 
-    # WHY (Blocker #5 from T001): Apex FusedLayerNorm requires CUDA-specific
-    # extensions not available on ROCm. torch.nn.LayerNorm is functionally
-    # equivalent and works on all backends.
-    """
+    if "apex" in sys.modules:
+        logger.info("apex already in sys.modules, skipping stub")
+        return
 
     if not IS_ROCM:
         logger.info("CUDA detected, skipping patch_apex_stubs stub")
         return
 
-    # Skip if a genuine apex installation is already present — we never want
-    # to shadow a working native build.
-    if "apex" in sys.modules:
-        logger.debug("apex already in sys.modules — skipping stub injection")
-        return
+    # WHY (Blocker #5 from T001): Apex FusedLayerNorm requires CUDA-specific
+    # extensions not available on ROCm. torch.nn.LayerNorm is functionally
+    # equivalent and works on all backends.
 
-    logger.info("Injecting apex stub: FusedLayerNorm → torch.nn.LayerNorm")
-
-    # Top-level apex package stub
     apex_mod = types.ModuleType("apex")
     apex_mod.__package__ = "apex"
     apex_mod.__path__ = []
 
-    # apex.normalization sub-module stub
-    apex_normalization_mod = types.ModuleType("apex.normalization")
-    # WHY FusedLayerNorm = LayerNorm: the two classes are API-compatible for
-    # all constructor signatures used in Cosmos (normalized_shape, eps).
-    # Always provide a CUDA fallback path via conditional imports (team rule):
-    # torch.nn.LayerNorm dispatches to cuDNN on CUDA and MIOpen on ROCm.
-    apex_normalization_mod.FusedLayerNorm = torch.nn.LayerNorm
-    apex_mod.normalization = apex_normalization_mod
+    apex_norm_mod = types.ModuleType("apex.normalization")
+    apex_norm_mod.__package__ = "apex.normalization"
+    apex_norm_mod.__path__ = []
+    apex_norm_mod.FusedLayerNorm = nn.LayerNorm
+    apex_norm_mod.FusedRMSNorm = nn.LayerNorm  # fallback alias
+    apex_norm_mod.MixedFusedLayerNorm = nn.LayerNorm  # another alias used by some models
 
+    apex_amp_mod = types.ModuleType("apex.amp")
+    apex_amp_mod.__package__ = "apex.amp"
+
+    # apex.normalization.fused_layer_norm submodule with same aliases
+    apex_fln_mod = types.ModuleType("apex.normalization.fused_layer_norm")
+    apex_fln_mod.__package__ = "apex.normalization.fused_layer_norm"
+    apex_fln_mod.FusedLayerNorm = nn.LayerNorm
+    apex_fln_mod.FusedRMSNorm = nn.LayerNorm
+    apex_fln_mod.MixedFusedLayerNorm = nn.LayerNorm
+
+    # Set parent references
+    apex_mod.normalization = apex_norm_mod
+    apex_mod.amp = apex_amp_mod
+    apex_norm_mod.fused_layer_norm = apex_fln_mod
+
+    # Register all in sys.modules
     sys.modules["apex"] = apex_mod
-    sys.modules["apex.normalization"] = apex_normalization_mod
+    sys.modules["apex.normalization"] = apex_norm_mod
+    sys.modules["apex.amp"] = apex_amp_mod
+    sys.modules["apex.normalization.fused_layer_norm"] = apex_fln_mod
 
-    logger.debug("apex stub registered: apex, apex.normalization")
+    logger.info("patch_apex_stubs: registered apex stubs (FusedLayerNorm -> nn.LayerNorm)")
 
 
 # ---------------------------------------------------------------------------
-# 4. xformers stubs — Blocker #6 from T001
+# SECTION 5: patch_xformers_stubs
 # ---------------------------------------------------------------------------
 
 def patch_xformers_stubs() -> None:
-    """Stub ``xformers`` and ``xformers.ops`` with an SDPA-backed shim.
+    """Stub ``xformers`` and ``xformers.ops`` with an SDPA-backed shim."""
 
-    # WHY (Blocker #6 from T001): xformers memory_efficient_attention uses
-    # CUDA-specific kernels. SDPA provides equivalent fused attention on ROCm
-    # via composable kernel backend.
-    """
+    if "xformers" in sys.modules:
+        logger.info("xformers already in sys.modules, skipping stub")
+        return
 
     if not IS_ROCM:
         logger.info("CUDA detected, skipping patch_xformers_stubs stub")
         return
 
-    # Skip if a genuine xformers installation is already present.
-    if "xformers" in sys.modules:
-        logger.debug("xformers already in sys.modules — skipping stub injection")
-        return
+    # WHY (Blocker #6 from T001): xformers memory_efficient_attention uses
+    # CUDA-specific kernels. SDPA provides equivalent fused attention on ROCm
+    # via composable kernel backend.
 
-    logger.info("Injecting xformers stub: memory_efficient_attention → SDPA")
+    def memory_efficient_attention(query, key, value, attn_bias=None, p=0.0, scale=None):
+        """xformers.ops.memory_efficient_attention backed by SDPA."""
+        if scale is not None:
+            query = query * scale
 
-    def memory_efficient_attention(
-        q,
-        k,
-        v,
-        attn_bias=None,
-        p: float = 0.0,
-        scale=None,
-    ):
-        """xformers.ops.memory_efficient_attention backed by SDPA.
-
-        WHY: The xformers signature uses (query, key, value) in
-        (batch, seqlen, nheads, headdim) layout — same as FlashAttention.
-        We transpose to SDPA's (batch, nheads, seqlen, headdim) convention,
-        call SDPA, then transpose back.  attn_bias is passed through as
-        attn_mask when provided.
-        """
-        # (batch, seqlen, nheads, headdim) → (batch, nheads, seqlen, headdim)
-        q = q.transpose(1, 2)
-        k = k.transpose(1, 2)
-        v = v.transpose(1, 2)
+        # Convert attn_bias to float mask if provided and it is a tensor
+        if attn_bias is not None and isinstance(attn_bias, torch.Tensor):
+            attn_bias = attn_bias.to(dtype=query.dtype)
 
         out = F.scaled_dot_product_attention(
-            q, k, v,
+            query, key, value,
             attn_mask=attn_bias,
             dropout_p=p,
-            scale=scale,
         )
 
-        # (batch, nheads, seqlen, headdim) → (batch, seqlen, nheads, headdim)
-        return out.transpose(1, 2)
+        return out
 
-    # Top-level xformers package stub
+    memory_efficient_attention_forward = memory_efficient_attention
+
+    class LowerTriangularMask:
+        """Type sentinel used by xformers for causal masking."""
+
+    # Build and register stub modules
     xformers_mod = types.ModuleType("xformers")
     xformers_mod.__package__ = "xformers"
     xformers_mod.__path__ = []
 
-    # xformers.ops sub-module stub
     xformers_ops_mod = types.ModuleType("xformers.ops")
+    xformers_ops_mod.__package__ = "xformers.ops"
+    xformers_ops_mod.__path__ = []
     xformers_ops_mod.memory_efficient_attention = memory_efficient_attention
-    xformers_mod.ops = xformers_ops_mod
+    xformers_ops_mod.memory_efficient_attention_forward = memory_efficient_attention_forward
+    xformers_ops_mod.LowerTriangularMask = LowerTriangularMask
 
+    xformers_ops_fmha_mod = types.ModuleType("xformers.ops.fmha")
+    xformers_ops_fmha_mod.__package__ = "xformers.ops.fmha"
+    xformers_ops_fmha_mod.memory_efficient_attention = memory_efficient_attention
+    xformers_ops_fmha_mod.memory_efficient_attention_forward = memory_efficient_attention_forward
+    xformers_ops_fmha_mod.LowerTriangularMask = LowerTriangularMask
+
+    # Set parent references
+    xformers_mod.ops = xformers_ops_mod
+    xformers_ops_mod.fmha = xformers_ops_fmha_mod
+
+    # Register all in sys.modules
     sys.modules["xformers"] = xformers_mod
     sys.modules["xformers.ops"] = xformers_ops_mod
+    sys.modules["xformers.ops.fmha"] = xformers_ops_fmha_mod
 
-    logger.debug("xformers stub registered: xformers, xformers.ops")
+    logger.info("patch_xformers_stubs: registered xformers stubs backed by SDPA")
 
 
 # ---------------------------------------------------------------------------
-# 5. apply_all_patches — orchestration entry point
+# SECTION 6: apply_all_patches
 # ---------------------------------------------------------------------------
 
 def apply_all_patches() -> None:
-    """Apply all ROCm/HIP compatibility patches in dependency order.
+    """Apply all ROCm/HIP compatibility patches.
 
+    Must be called before any Cosmos or diffusers imports to ensure stubs are in
+    sys.modules before downstream code tries to import them.
+    """
     # WHY: Must be called before any Cosmos or diffusers imports to ensure stubs
     # are in sys.modules before downstream code tries to import them.
 
-    Patch application order matters:
-      1. flash_attn  — no dependencies on other stubs
-      2. torch_amp   — patches torch itself, must precede model loads
-      3. apex        — model architecture imports; after torch patches
-      4. xformers    — attention backend; after flash_attn stub is in place
-    """
-    # Configure logging for this module if no handlers are set up yet.
-    # WHY: apply_all_patches() may be called very early (before the host
-    # application configures logging), so we add a basic StreamHandler to
-    # ensure patch activity is visible in the terminal during debugging.
-    if not logging.root.handlers:
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        )
+    logging.basicConfig(level=logging.INFO, format="%(name)s - %(levelname)s - %(message)s")
+
+    logger.info(
+        "apply_all_patches: IS_ROCM=%s, torch=%s, hip=%s",
+        IS_ROCM,
+        torch.__version__,
+        getattr(torch.version, "hip", "N/A"),
+    )
 
     if IS_ROCM:
-        logger.info(
-            "=== Applying ROCm/HIP compatibility patches (ROCm mode) ===  "
-            "torch=%s  hip=%s",
-            torch.__version__,
-            torch.version.hip,
-        )
+        logger.info("Operating in ROCm mode — applying all patches")
     else:
-        logger.info(
-            "=== Applying ROCm/HIP compatibility patches (CUDA mode — stubs will be skipped) ===  "
-            "torch=%s",
-            torch.__version__,
-        )
-
-    logger.info("IS_ROCM=%s  (torch.version.hip=%s)", IS_ROCM, getattr(torch.version, "hip", None))
+        logger.info("Operating in CUDA mode — patches will be skipped (safe no-op)")
 
     patch_flash_attn()
     patch_torch_amp()
     patch_apex_stubs()
     patch_xformers_stubs()
 
-    logger.info("=== All patches applied successfully ===")
+    logger.info("apply_all_patches: complete")
 
 
 # ---------------------------------------------------------------------------
-# 6. __main__ block — quick smoke-test / standalone invocation
+# SECTION 7: __main__ block
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     apply_all_patches()
-    print("patches/apply_patches.py: all ROCm/HIP compatibility patches applied.")
-    print(f"  IS_ROCM            : {IS_ROCM}")
-    print(f"  flash_attn         : {sys.modules.get('flash_attn')}")
-    print(f"  apex               : {sys.modules.get('apex')}")
-    print(f"  xformers           : {sys.modules.get('xformers')}")
-    print(f"  torch.cuda.amp.autocast : {torch.cuda.amp.autocast}")
+    print(f"ROCm compatibility patches applied. IS_ROCM={IS_ROCM}")
+    stub_modules = [
+        k for k in sorted(sys.modules)
+        if any(k.startswith(p) for p in ("flash_attn", "apex", "xformers"))
+    ]
+    print(f"Stub modules registered: {stub_modules}")
