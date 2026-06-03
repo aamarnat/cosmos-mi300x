@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Configuration via environment variables with defaults
-IMAGE_NAME="${IMAGE_NAME:-cosmos-rocm:latest}"
+IMAGE_NAME="${IMAGE_NAME:-cosmos-rocm:1.0.0}"  # tested with ROCm 6.2; override via IMAGE_NAME env var
 CONTAINER_NAME="${CONTAINER_NAME:-cosmos-rocm-bench}"
 WORKSPACE="${WORKSPACE:-$(pwd)}"
 
