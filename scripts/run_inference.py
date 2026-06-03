@@ -22,9 +22,8 @@ Usage
 Required packages (exact pins for reproducibility)
 ---------------------------------------------------
     torch          == 2.10.0  (ROCm 7.2.4 build for AMD MI300X; see Dockerfile)
-    diffusers      == 0.33.0  (Cosmos pipeline support; alternatively pin to
-                               github.com/nvidia-cosmos/cosmos-predict2.5 at
-                               commit 441b89740d91922737008a61e7f71407d47944e7)
+    diffusers      — Requires diffusers installed from source at commit 441b89740d91922737008a61e7f71407d47944e7
+                     pip install git+https://github.com/huggingface/diffusers.git@441b89740d91922737008a61e7f71407d47944e7
     Pillow         == 10.4.0
     imageio        == 2.36.1
     imageio-ffmpeg == 0.5.1   (libav backend used by imageio for MP4 write)
