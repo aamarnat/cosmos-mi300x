@@ -7,79 +7,70 @@ from PIL import Image, ImageDraw, ImageFilter
 
 
 def generate_ball_on_table(output_path: str, width: int = 1280, height: int = 720):
-    # --- 2. Background: light grey-blue vertical gradient ---
-    top_color = np.array([0xC8, 0xD8, 0xE8], dtype=np.float64)
-    bot_color = np.array([0xE8, 0xEA, 0xF0], dtype=np.float64)
-    gradient = np.zeros((height, width, 3), dtype=np.uint8)
-    for y in range(height):
-        t = y / (height - 1)
-        color = (1 - t) * top_color + t * bot_color
-        gradient[y, :] = color.astype(np.uint8)
+    # --- Background: light grey-blue vertical gradient ---
+    top_color = np.array([0xC8, 0xD8, 0xE8], dtype=np.float32)
+    bot_color = np.array([0xE8, 0xEA, 0xF0], dtype=np.float32)
+    # Vectorized gradient: interpolation factors for every row
+    t = np.linspace(0.0, 1.0, height, dtype=np.float32).reshape(height, 1)
+    gradient = ((1.0 - t) * top_color + t * bot_color).astype(np.uint8)
+    # Broadcast across width
+    bg_array = np.broadcast_to(gradient[:, np.newaxis, :], (height, width, 3)).copy()
 
-    img = Image.fromarray(gradient, "RGB")
-    draw = ImageDraw.Draw(img)
+    img = Image.fromarray(bg_array, "RGB")
 
-    # --- 3. Table surface: bottom 40% with wood brown + grain lines ---
-    table_y = 432  # y >= 432 is bottom 40%
-    base_wood = np.array([0x8B, 0x69, 0x14], dtype=np.float64)
-    grain_color = np.array([0x7A, 0x5C, 0x10], dtype=np.float64)
-    alpha = 0.3
+    # --- Table surface: bottom 40% ---
+    table_y = height - int(height * 0.40)
+    base_wood = np.array([0x8B, 0x69, 0x14], dtype=np.float32)
+    grain_color = np.array([0x7A, 0x5C, 0x10], dtype=np.float32)
+    alpha = 0.30
 
     arr = np.array(img)
-    # Fill table area with base wood color
+    # Fill table region with base wood color
     arr[table_y:, :] = base_wood.astype(np.uint8)
 
     # Add horizontal grain lines at y+4, y+8, y+12 intervals
     for offset in (4, 8, 12):
-        y = table_y + offset
-        while y < height:
-            row = arr[y, :].astype(np.float64)
-            blended = (1 - alpha) * row + alpha * grain_color
-            arr[y, :] = np.clip(blended, 0, 255).astype(np.uint8)
-            y += 12  # repeat at +12 pixel intervals
+        for y in range(table_y + offset, height, offset):
+            row = arr[y].astype(np.float32)
+            arr[y] = np.clip(row * (1.0 - alpha) + grain_color * alpha, 0, 255).astype(np.uint8)
+
+    # --- Table edge: 8px darker strip at boundary ---
+    edge_color = np.array([0x5C, 0x3D, 0x0A], dtype=np.uint8)
+    y_start = max(table_y - 4, 0)  # 428 when table_y=432
+    y_end = min(table_y + 4, height)  # 436 when table_y=432
+    arr[y_start:y_end, :] = edge_color
 
     img = Image.fromarray(arr, "RGB")
-    draw = ImageDraw.Draw(img)
 
-    # --- 4. Table edge: 8px darker strip at y=432 boundary (y=428..436) ---
-    draw.rectangle([0, 428, width - 1, 435], fill=(0x5C, 0x3D, 0x0A))
-
-    # --- 5. Ball shadow: ellipse on RGBA overlay ---
+    # --- Ball shadow (RGBA overlay) ---
+    img_rgba = img.convert("RGBA")
     shadow_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     shadow_draw = ImageDraw.Draw(shadow_layer)
-    shadow_draw.ellipse([560, 510, 720, 530], fill=(0, 0, 0, 60))
+    shadow_draw.ellipse((560, 510, 720, 530), fill=(0, 0, 0, 60))
+    img_rgba = Image.alpha_composite(img_rgba, shadow_layer)
 
-    img = img.convert("RGBA")
-    img = Image.alpha_composite(img, shadow_layer)
+    # --- Ball ---
+    ball_draw = ImageDraw.Draw(img_rgba)
+    ball_draw.ellipse((550, 342, 730, 522), fill="#CC2200")
 
-    # --- 6. Ball ---
-    draw = ImageDraw.Draw(img)
-    draw.ellipse([550, 342, 730, 522], fill=(0xCC, 0x22, 0x00, 255))
-
-    # --- 7. Specular highlight with Gaussian blur (step 9) ---
+    # --- Specular highlight (RGBA overlay, blurred) ---
     highlight_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     highlight_draw = ImageDraw.Draw(highlight_layer)
-    highlight_draw.ellipse([610, 398, 660, 430], fill=(255, 255, 255, 180))
-
-    # --- 9. Gaussian blur on specular highlight layer ---
+    highlight_draw.ellipse((610, 398, 660, 430), fill=(255, 255, 255, 180))
     highlight_layer = highlight_layer.filter(ImageFilter.GaussianBlur(radius=1))
+    img_rgba = Image.alpha_composite(img_rgba, highlight_layer)
 
-    img = Image.alpha_composite(img, highlight_layer)
-
-    # --- 8. Ambient shading: darken left/right 15% by 20% ---
-    arr = np.array(img).astype(np.float64)
-    left_bound = 192   # 15% of 1280
-    right_bound = 1088  # 85% of 1280
-
+    # --- Ambient shading: darken left/right 15% by 20% ---
+    arr = np.array(img_rgba).astype(np.float32)
+    left_bound = int(width * 0.15)   # 192 for 1280
+    right_bound = int(width * 0.85)  # 1088 for 1280
     arr[:, :left_bound, :3] *= 0.8
     arr[:, right_bound:, :3] *= 0.8
     arr = np.clip(arr, 0, 255).astype(np.uint8)
 
-    img = Image.fromarray(arr, "RGBA")
-
-    # --- 10. Save as RGB PNG ---
-    img = img.convert("RGB")
-    img.save(output_path, "PNG")
+    # --- Save as RGB PNG ---
+    final = Image.fromarray(arr, "RGBA").convert("RGB")
+    final.save(output_path, "PNG")
 
 
 if __name__ == "__main__":
