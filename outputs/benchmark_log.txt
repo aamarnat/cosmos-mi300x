@@ -1,0 +1,33 @@
+[17:29:25] ============================================================
+[17:29:25] Cosmos ROCm Inference Benchmark
+[17:29:25] ============================================================
+[17:29:25] Python   : 3.12.3
+[17:29:25] PyTorch  : 2.10.0+rocm7.2.4.git3d3aa833
+[17:29:25] ROCm/HIP : 7.2.53211
+[17:29:25] CUDA avail: True
+[17:29:25] GPU count : 1
+[17:29:25] 
+[17:29:25] Device: cuda:0
+[17:29:25] Dtype: torch.float16
+[17:29:25] Latent shape: (B=1, C=16, T=13, H=60, W=104)
+[17:29:25] Sequence length (T×H×W): 81,120
+[17:29:25] Denoising steps: 50
+[17:29:25] GPU: AMD Instinct MI300X
+[17:29:25] Total VRAM: 192.0 GiB
+[17:29:25] Allocating benchmark tensors on device…
+[17:29:26] Tensor allocation: 272.1 ms
+[17:29:26] Running warm-up (3 steps)…
+[17:29:27] Warm-up complete.
+[17:29:27] Starting 50-step timed benchmark…
+[17:29:28]   step   1/50  latency=1205.8 ms
+[17:29:29]   step  11/50  latency=86.2 ms
+[17:29:30]   step  21/50  latency=86.1 ms
+[17:29:30]   step  31/50  latency=86.3 ms
+[17:29:31]   step  41/50  latency=85.9 ms
+[17:29:32]   step  50/50  latency=84.7 ms
+[17:29:32] --- Benchmark Results ---
+[17:29:32] Total wall-clock time : 5.41 s
+[17:29:32] Mean step latency     : 108.1 ms
+[17:29:32] P50 step latency      : 85.8 ms
+[17:29:32] P95 step latency      : 86.6 ms
+[17:29:32] Peak VRAM             : 2472.0 MiB

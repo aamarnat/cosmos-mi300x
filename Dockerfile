@@ -28,13 +28,13 @@ RUN pip install --no-cache-dir \
     "einops==0.8.0" \
     "safetensors==0.4.3" \
     "sentencepiece==0.2.0" \
-    "tokenizers==0.19.0" \
+    "tokenizers==0.20.3" \
     "pytest==8.0.0" \
     "tqdm==4.66.0"
 
 # GPU passthrough validation script (team rule: must validate ROCm/GPU inside container)
 # This script is run at container startup when VALIDATE_GPU=1, or manually via ./validate_gpu.sh
-RUN printf '#!/bin/bash\n\
+RUN mkdir -p /workspace && printf '#!/bin/bash\n\
 set -euo pipefail\n\
 \n\
 echo "=== GPU Passthrough Validation ==="\n\
