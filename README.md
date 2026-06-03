@@ -6,16 +6,17 @@ Cosmos 2.5 Predict 14B benchmark on AMD Instinct MI300X via ROCm.
 
 ## Prerequisites
 
-- **ROCm 6.4+** installed on host
-- **Docker 24+** with the compose plugin
-- **AMD Instinct MI300X** GPU (192 GB VRAM)
-- Model weights — download with the exact command below:
+- **ROCm 6.4+** installed on the host (drivers + runtime)
+- **Docker 24+** with the Compose plugin (`docker compose` or `docker-compose`)
+- **AMD Instinct MI300X GPU** (192 GB VRAM)
 
-  ```bash
-  huggingface-cli download nvidia/Cosmos-2.5-Predict-14B --local-dir ./weights/nvidia/Cosmos-2.5-Predict-14B
-  ```
+### Download model weights
 
-  > **Note:** The model is approximately **42.7 GB**; ensure sufficient disk space before downloading.
+```bash
+huggingface-cli download nvidia/Cosmos-2.5-Predict-14B --local-dir ./weights/nvidia/Cosmos-2.5-Predict-14B
+```
+
+> **Note:** The model checkpoint is approximately **42.7 GB**. Ensure you have sufficient disk space and a stable network connection before downloading.
 
 ---
 
@@ -26,7 +27,7 @@ git clone <this-repo> && cd <this-repo>
 ./run.sh /path/to/weights
 ```
 
-> **Note:** Run `chmod +x run.sh` if not already executable.
+> **Note:** If `run.sh` is not already executable, run `chmod +x run.sh` first.
 
 ---
 
@@ -34,12 +35,25 @@ git clone <this-repo> && cd <this-repo>
 
 | Script | Description | Outputs |
 |---|---|---|
-| `run.sh` | Orchestrates the full pipeline: pre-flight GPU check, Docker image build, benchmark execution via docker-compose, and final report display. Accepts an optional `WEIGHTS_PATH` argument (default `./weights`). | `cosmos_benchmark_results.md`, `outputs/timing_results.json`, `outputs/output_bf16.mp4`, `outputs/output_fp16.mp4` |
-| `docker-compose.yml` | Defines the `cosmos-benchmark` service: exposes `/dev/kfd` and `/dev/dri` for AMD GPU access, sets ROCm environment variables (`HIP_VISIBLE_DEVICES`, `PYTORCH_ROCM_ARCH`, `TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL`), and mounts weights (read-only) and outputs (read-write) volumes. | — |
-| `Dockerfile` | Builds the `cosmos-rocm` image from `rocm/pytorch:rocm6.4.4_ubuntu22.04_py3.10_pytorch_release_2.7.1`; installs `ffmpeg`, Python dependencies (`diffusers`, `transformers`, `accelerate`, `safetensors`, etc.), and validates the ROCm/PyTorch installation at build time. | `cosmos-rocm:latest` Docker image |
-| `generate_input_image.py` | Creates a synthetic test input image (`assets/ball_on_table.png`) used as the conditioning frame for inference. | `assets/ball_on_table.png` |
-| `run_benchmark.py` | Loads the Cosmos 2.5 Predict 14B model, runs inference in both BF16 and FP16 precision with wall-clock timing for each stage (load, preprocess, denoise, postprocess), and writes timing data and output videos. | `outputs/timing_results.json`, `outputs/output_bf16.mp4`, `outputs/output_fp16.mp4` |
-| `generate_report.py` | Reads `outputs/timing_results.json` and renders a human-readable Markdown benchmark report (`cosmos_benchmark_results.md`) with per-stage timing tables and system info. | `cosmos_benchmark_results.md` |
+| `run.sh` | Orchestrates the full benchmark pipeline: verifies AMD GPU presence (`/dev/kfd`), creates output directories, builds the Docker image, runs the benchmark container via `docker-compose`, and prints the final report to stdout. | `cosmos_benchmark_results.md`, `outputs/timing_results.json`, `outputs/output_bf16.mp4`, `outputs/output_fp16.mp4` |
+| `docker-compose.yml` | Defines the `cosmos-benchmark` service: exposes AMD GPU devices (`/dev/kfd`, `/dev/dri`), sets ROCm environment variables (`HIP_VISIBLE_DEVICES`, `PYTORCH_ROCM_ARCH`, `TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL`), maps the weights volume read-only and the outputs volume read-write, and sequences the three Python scripts via `bash -c`. | (service definition only) |
+| `Dockerfile` | Builds the `cosmos-rocm` image on top of ROCm base: installs PyTorch for ROCm, installs Python dependencies (`diffusers`, `imageio`, `Pillow`, `numpy`, etc.), and copies all benchmark scripts into `/workspace`. | Docker image `cosmos-rocm:0.1.0` |
+| `generate_input_image.py` | Creates the synthetic test input image (`assets/ball_on_table.png`) — a programmatically rendered scene used as the conditioning frame for all inference runs. No GPU required. | `assets/ball_on_table.png` |
+| `run_benchmark.py` | Loads the Cosmos 2.5 Predict 14B model in BF16 and FP16 and benchmarks each stage of the pipeline using wall-clock timing (`time.perf_counter`). For each precision, it performs **1 warm-up inference run** (excluded from timing, recorded as `preprocess_time_s` to allow the ROCm kernel compiler and memory allocator to reach steady state) followed by **1 measured inference run** (recorded as `denoise_time_s`). Timing figures in `outputs/timing_results.json` and `cosmos_benchmark_results.md` reflect **only the measured run**, not the warm-up run, ensuring results represent representative steady-state performance rather than cold-start latency. Also records VRAM peak/average per stage via a background polling thread. | `outputs/timing_results.json`, `outputs/output_bf16.mp4`, `outputs/output_fp16.mp4` |
+| `generate_report.py` | Reads `outputs/timing_results.json` and renders a human-readable Markdown benchmark report, including per-stage timings, VRAM usage, system information, and a precision comparison summary. | `cosmos_benchmark_results.md` |
+
+---
+
+## Benchmark Methodology
+
+`run_benchmark.py` separates warm-up from measurement for each precision (BF16, FP16):
+
+1. **Warm-up run (1 iteration):** A full inference pass is executed and timed as `preprocess_time_s`. This run is intentionally excluded from the reported benchmark figures. Its purpose is to trigger ROCm kernel JIT compilation (AOTriton / CK kernels), prime the HIP memory allocator, and allow the GPU to reach thermal and clock steady state.
+2. **Measured run (1 iteration):** A second full inference pass is executed immediately after the warm-up and timed as `denoise_time_s`. This is the figure reported in `outputs/timing_results.json` and `cosmos_benchmark_results.md`.
+
+**All timing uses wall-clock time** (`time.perf_counter`) with `torch.cuda.synchronize()` called before and after each timed region to ensure GPU work is fully complete before the clock stops.
+
+> **Important:** The `preprocess_time_s` field in the JSON represents the warm-up run and will typically be slower than `denoise_time_s` due to first-run kernel compilation overhead. Do **not** use `preprocess_time_s` as a representative performance figure.
 
 ---
 
@@ -47,37 +61,40 @@ git clone <this-repo> && cd <this-repo>
 
 | File | Description |
 |---|---|
-| `cosmos_benchmark_results.md` | Markdown benchmark report with per-stage timing for BF16 and FP16 runs, system info, and a summary of the faster precision. |
-| `outputs/timing_results.json` | Raw JSON with full timing data, VRAM peaks, system info (GPU, software, host), and per-precision results. |
-| `outputs/ball_on_table_*.mp4` | Generated video outputs (e.g. `outputs/output_bf16.mp4`, `outputs/output_fp16.mp4`) — 24-frame world-model predictions conditioned on the synthetic input image. |
+| `cosmos_benchmark_results.md` | Human-readable Markdown report with per-stage timings, VRAM usage, and precision comparison. Generated by `generate_report.py`. |
+| `outputs/timing_results.json` | Machine-readable JSON with raw timing and VRAM statistics for both BF16 and FP16 runs, plus system info. Timing figures reflect **measured runs only** (warm-up excluded). |
+| `outputs/output_bf16.mp4` | Generated video in BF16 precision — 24 frames encoded via `imageio`/ffmpeg at 5 fps (configurable via `--dt`). |
+| `outputs/output_fp16.mp4` | Generated video in FP16 precision — same configuration as BF16. May exhibit black/NaN frames on some ops; see Known Issues. |
 
 ---
 
 ## Interpreting Timing Results
 
-All timing uses **wall-clock time** (`time.perf_counter`), not CPU time.
+The benchmark measures four timing stages per precision. Here is what each represents:
 
-| Stage | Explanation |
-|---|---|
-| **Model loading** | One-time cost dominated by disk read of safetensors checkpoints (~42.7 GB). Repeated runs benefit from OS page-cache warmup. |
-| **Preprocessing** | Near-zero — consists of a single PIL resize of the input image to the model's expected resolution. |
-| **Denoising** | Main compute cost; scales linearly with `--steps` and with frame count. This is where MI300X GPU utilisation is highest. |
-| **Postprocessing** | `ffmpeg` video encode of the decoded frames to MP4; typically < 2 s regardless of frame count. |
+| Stage | JSON field | What it measures |
+|---|---|---|
+| Model loading | `load_time_s` | One-time cost to load and move model weights to GPU VRAM. Dominated by disk read of safetensors files (~42.7 GB). Not representative of steady-state inference. |
+| Preprocessing (warm-up) | `preprocess_time_s` | **Warm-up inference run** — excluded from representative timing. Triggers ROCm kernel compilation and memory allocator warm-up. Will be slower than the measured run. |
+| Denoising (measured) | `denoise_time_s` | **Measured inference run** — the primary benchmark figure. Main compute cost; scales linearly with `--steps` and with frame count. |
+| Postprocessing | `postprocess_time_s` | ffmpeg video encode via `imageio.mimwrite`. Typically under 2 seconds; CPU-bound. |
 
-**BF16 vs FP16:**
-- **BF16** is the officially tested and recommended precision for Cosmos 2.5 Predict 14B.
-- **FP16** may be marginally faster on some ops but risks **numerical overflow** on certain layers, producing black frames or NaN outputs. If you observe black/NaN frames, fall back to BF16.
+**Additional notes:**
+
+- **BF16 vs FP16:** BF16 (`bfloat16`) is the officially tested and supported precision for Cosmos 2.5 Predict. FP16 (`float16`) may be marginally faster in raw compute but risks numerical overflow (manifesting as black or NaN frames) on certain ops. Always validate FP16 output visually before treating its timing as reliable.
+- **All timing uses wall-clock time** via `time.perf_counter`, not CPU time. `torch.cuda.synchronize()` is called before each clock start and after each clock stop to ensure GPU-side work is fully accounted for.
+- **VRAM figures** (`*_vram_peak`, `*_vram_avg`) are polled from `torch.cuda.memory_allocated()` by a background thread at 50 ms intervals and represent PyTorch-managed allocations only.
 
 ---
 
 ## Known Issues on MI300X
 
-1. **`TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1` is required** — without it, the Scaled Dot-Product Attention (SDPA) composable-kernel (CK) backend is not activated and performance degrades significantly or errors out.
+1. **`TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1` is required** for the Scaled Dot-Product Attention (SDPA) Composable Kernel (CK) backend. Without this variable, the AOTriton experimental kernel path is disabled and SDPA may fall back to a slower or unsupported implementation.
 
-2. **Do NOT install `flash-attn`** — it fails to compile on ROCm without a CUDA toolkit present. The AOTriton-backed SDPA path (enabled by item 1 above) is the correct ROCm equivalent.
+2. **Do NOT install `flash-attn`** — the `flash-attn` Python package requires CUDA toolkit headers at compile time and will fail to build in a ROCm-only environment. The benchmark uses PyTorch's native SDPA with CK kernels instead.
 
-3. **`transformer_engine`, `natten`, and `xformers` are CUDA-only** — they have no ROCm-compatible builds and are excluded from the `Dockerfile`. Do not attempt to install them.
+3. **`transformer_engine`, `natten`, and `xformers` are CUDA-only** and are explicitly excluded from this setup. None of these packages support ROCm without substantial patching. The Dockerfile does not install them.
 
-4. **`HF_HOME` and volume mapping** — the container sets `HF_HOME=/workspace/.cache/huggingface`. If you want to reuse a host-side Hugging Face cache across runs, add a volume mapping such as `~/.cache/huggingface:/workspace/.cache/huggingface` in `docker-compose.yml`. By default the cache is ephemeral and discarded when the container exits.
+4. **`HF_HOME` and volume mapping:** The `docker-compose.yml` sets `HF_HOME=/workspace/.cache/huggingface` inside the container. If you want to reuse a pre-populated Hugging Face cache from the host, add a volume mount for that path (e.g., `~/.cache/huggingface:/workspace/.cache/huggingface`). By default the cache is ephemeral and is discarded when the container exits.
 
-5. **FP16 overflow → black/NaN frames** — if the FP16 run produces a black video or NaN values in `timing_results.json`, this is a known precision overflow issue. Fall back to BF16 (`--dtype bf16`) which is the officially validated precision for this model.
+5. **FP16 overflow — black or NaN frames:** If the FP16 output video (`outputs/output_fp16.mp4`) shows entirely black frames or visual noise, this is caused by numerical overflow in FP16 activations. Fall back to BF16 (`outputs/output_bf16.mp4`), which is the officially supported precision and does not exhibit this issue on MI300X.
