@@ -434,8 +434,8 @@ def main():
 
     # Timing table
     md.append("## Timing\n")
-    md.append("| # | Check | Elapsed |")
-    md.append("|---|-------|---------|")
+    md.append("| # | Check | Duration (seconds) |")
+    md.append("|---|-------|--------------------|")
     for r in results:
         md.append(f"| {r.number} | {r.name} | {r.elapsed:.2f} s |")
     md.append("")

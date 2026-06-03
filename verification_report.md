@@ -1,6 +1,6 @@
 # system_info.py Verification Report
 
-**Timestamp:** 2026-06-03T04:25:53.406028+00:00
+**Timestamp:** 2026-06-03T04:27:43.838318+00:00
 
 **Python:** `/home/aamarnat/projects/parallelization_sarathi/sarathi/.venv/bin/python`
 
@@ -33,15 +33,15 @@ No failures or fallbacks occurred.
 
 ## Timing
 
-| # | Check | Elapsed |
-|---|-------|---------|
+| # | Check | Duration (seconds) |
+|---|-------|--------------------|
 | 1 | File exists | 0.00 s |
-| 2 | Importability | 11.14 s |
-| 3 | Schema completeness | 10.44 s |
-| 4 | No None values | 0.85 s |
-| 5 | Type checks | 0.81 s |
+| 2 | Importability | 11.32 s |
+| 3 | Schema completeness | 10.45 s |
+| 4 | No None values | 0.86 s |
+| 5 | Type checks | 0.77 s |
 | 6 | Subprocess safety — static analysis | 0.02 s |
-| 7 | Standalone execution | 11.64 s |
+| 7 | Standalone execution | 10.83 s |
 | 8 | Docstring / commands documentation | 0.01 s |
 
 ## Summary
