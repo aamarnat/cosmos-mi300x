@@ -1,0 +1,45 @@
+version: "3.8"
+
+services:
+  cosmos-benchmark:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cosmos-rocm:latest
+    # AMD GPU access on ROCm
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    group_add:
+      - video
+    ipc: host
+    # Mount weights read-only, outputs read-write
+    volumes:
+      - "${WEIGHTS_PATH:-./weights}:/weights:ro"
+      - "./outputs:/workspace/outputs"
+      - "./assets:/workspace/assets"
+    environment:
+      - HIP_VISIBLE_DEVICES=0
+      - PYTORCH_ROCM_ARCH=gfx942
+      - TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1
+      - TOKENIZERS_PARALLELISM=false
+      - TRANSFORMERS_NO_ADVISORY_WARNINGS=1
+      # Set HF cache inside container
+      - HF_HOME=/workspace/.cache/huggingface
+    working_dir: /workspace
+    command: >
+      bash -c "
+        echo '=== Generating input image ===' &&
+        python generate_input_image.py &&
+        echo '=== Running benchmark ===' &&
+        python run_benchmark.py
+          --input /workspace/assets/ball_on_table.png
+          --output-dir /workspace/outputs
+          --num-frames 24
+          --dt 0.2
+          --model-path /weights/nvidia/Cosmos-2.5-Predict-14B
+          --steps 35 &&
+        echo '=== Generating report ===' &&
+        python generate_report.py &&
+        echo '=== Done. Report at cosmos_benchmark_results.md ==='
+      "
