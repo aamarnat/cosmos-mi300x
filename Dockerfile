@@ -46,7 +46,7 @@ RUN pip install \
 
 RUN git clone https://github.com/nvidia-cosmos/cosmos-predict2.5 /workspace/cosmos-predict2.5 \
     && cd /workspace/cosmos-predict2.5 \
-    && git checkout main \
+    && git checkout 441b89740d91922737008a61e7f71407d47944e7 \
     && pip install --no-deps -e .
 
 RUN pip install \
