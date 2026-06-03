@@ -99,14 +99,14 @@ def run_precision(model_path: str, input_image: Image.Image,
     result["load_vram_avg"]  = tracker_load.avg
 
     # ------------------------------------------------------------------ #
-    # Stage 2 – First (warm-up) inference                                  #
+    # Stage 2 – Preprocess (warm-up / input preparation)                   #
     # ------------------------------------------------------------------ #
     generator = torch.Generator(device="cuda").manual_seed(42)
 
-    tracker_warmup = VRAMTracker()
+    tracker_preprocess = VRAMTracker()
     torch.cuda.synchronize()
-    t0_warmup = time.perf_counter()
-    tracker_warmup.start()
+    t0_preprocess = time.perf_counter()
+    tracker_preprocess.start()
 
     output = pipe(
         image=input_image,
@@ -116,28 +116,28 @@ def run_precision(model_path: str, input_image: Image.Image,
         generator=generator,
     )
 
-    tracker_warmup.stop()
+    tracker_preprocess.stop()
     torch.cuda.synchronize()
-    t1_warmup = time.perf_counter()
+    t1_preprocess = time.perf_counter()
 
     frames = output.frames[0]
     assert len(frames) == num_frames, (
         f"Expected {num_frames} frames, got {len(frames)}"
     )
 
-    result["warmup_time_s"]    = t1_warmup - t0_warmup
-    result["warmup_vram_peak"] = tracker_warmup.peak
-    result["warmup_vram_avg"]  = tracker_warmup.avg
+    result["preprocess_time_s"]    = t1_preprocess - t0_preprocess
+    result["preprocess_vram_peak"] = tracker_preprocess.peak
+    result["preprocess_vram_avg"]  = tracker_preprocess.avg
 
     # ------------------------------------------------------------------ #
-    # Stage 3 – Timed inference                                            #
+    # Stage 3 – Denoise (timed inference / denoising)                      #
     # ------------------------------------------------------------------ #
     generator2 = torch.Generator(device="cuda").manual_seed(42)
 
-    tracker_infer = VRAMTracker()
+    tracker_denoise = VRAMTracker()
     torch.cuda.synchronize()
-    t0_infer = time.perf_counter()
-    tracker_infer.start()
+    t0_denoise = time.perf_counter()
+    tracker_denoise.start()
 
     output = pipe(
         image=input_image,
@@ -147,21 +147,21 @@ def run_precision(model_path: str, input_image: Image.Image,
         generator=generator2,
     )
 
-    tracker_infer.stop()
+    tracker_denoise.stop()
     torch.cuda.synchronize()
-    t1_infer = time.perf_counter()
+    t1_denoise = time.perf_counter()
 
     frames = output.frames[0]
     assert len(frames) == num_frames, (
         f"Expected {num_frames} frames, got {len(frames)}"
     )
 
-    result["infer_time_s"]    = t1_infer - t0_infer
-    result["infer_vram_peak"] = tracker_infer.peak
-    result["infer_vram_avg"]  = tracker_infer.avg
+    result["denoise_time_s"]    = t1_denoise - t0_denoise
+    result["denoise_vram_peak"] = tracker_denoise.peak
+    result["denoise_vram_avg"]  = tracker_denoise.avg
 
     # ------------------------------------------------------------------ #
-    # Stage 4 – Video save                                                 #
+    # Stage 4 – Postprocess (video encoding and save)                      #
     # ------------------------------------------------------------------ #
     os.makedirs(output_dir, exist_ok=True)
     video_path = os.path.join(output_dir, f"output_{precision}.mp4")
@@ -170,25 +170,25 @@ def run_precision(model_path: str, input_image: Image.Image,
     # Convert PIL frames to numpy uint8 arrays for imageio
     np_frames = [np.array(f) for f in frames]
 
-    tracker_save = VRAMTracker()
+    tracker_postprocess = VRAMTracker()
     torch.cuda.synchronize()
-    t0_save = time.perf_counter()
-    tracker_save.start()
+    t0_postprocess = time.perf_counter()
+    tracker_postprocess.start()
 
     imageio.mimwrite(video_path, np_frames, fps=fps, format="mp4")
 
-    tracker_save.stop()
+    tracker_postprocess.stop()
     torch.cuda.synchronize()
-    t1_save = time.perf_counter()
+    t1_postprocess = time.perf_counter()
 
     # File integrity check
     assert os.path.exists(video_path), f"Video file not found: {video_path}"
     assert os.path.getsize(video_path) > 0, f"Video file is empty: {video_path}"
 
-    result["save_time_s"]    = t1_save - t0_save
-    result["save_vram_peak"] = tracker_save.peak
-    result["save_vram_avg"]  = tracker_save.avg
-    result["video_path"]     = video_path
+    result["postprocess_time_s"]    = t1_postprocess - t0_postprocess
+    result["postprocess_vram_peak"] = tracker_postprocess.peak
+    result["postprocess_vram_avg"]  = tracker_postprocess.avg
+    result["video_path"]            = video_path
 
     return result
 
@@ -227,10 +227,10 @@ def main():
                 output_dir=args.output_dir,
             )
             all_results.append(res)
-            print(f"  load     : {res['load_time_s']:.2f} s")
-            print(f"  warm-up  : {res['warmup_time_s']:.2f} s")
-            print(f"  inference: {res['infer_time_s']:.2f} s")
-            print(f"  save     : {res['save_time_s']:.2f} s")
+            print(f"  load       : {res['load_time_s']:.2f} s")
+            print(f"  preprocess : {res['preprocess_time_s']:.2f} s")
+            print(f"  denoise    : {res['denoise_time_s']:.2f} s")
+            print(f"  postprocess: {res['postprocess_time_s']:.2f} s")
         except Exception:
             tb = traceback.format_exc()
             errors[precision] = tb
@@ -246,7 +246,7 @@ def main():
     # Determine faster precision when both succeed
     faster_precision = None
     if len(all_results) == 2:
-        times = {r["precision"]: r["infer_time_s"] for r in all_results}
+        times = {r["precision"]: r["denoise_time_s"] for r in all_results}
         faster_precision = min(times, key=times.get)
 
     # Build JSON payload
