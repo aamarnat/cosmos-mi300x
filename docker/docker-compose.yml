@@ -17,19 +17,19 @@ services:
     security_opt:
       - seccomp:unconfined
     environment:
-      - PYTORCH_ROCM_ARCH=gfx90a
-      - HSA_OVERRIDE_GFX_VERSION=9.0.0
+      - PYTORCH_ROCM_ARCH=gfx1100
+      - HSA_OVERRIDE_GFX_VERSION=11.0.0
       - ROCR_VISIBLE_DEVICES=0
       - HIP_VISIBLE_DEVICES=0
       - HSA_ENABLE_SDMA=0
-      - GPU_MAX_HW_QUEUES=8
+      - GPU_MAX_HW_QUEUES=2
       - TOKENIZERS_PARALLELISM=false
-      - HF_HOME=/workspace/huggingface
+      - HF_HOME=/workspace/.cache/huggingface
       - PYTHONPATH=/workspace
     volumes:
       - ./workspace:/workspace/workspace
       - ..:/workspace
-      - huggingface-cache:/workspace/huggingface
+      - huggingface-cache:/workspace/.cache/huggingface
     working_dir: /workspace
     stdin_open: true
     tty: true
