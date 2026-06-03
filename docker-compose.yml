@@ -1,0 +1,46 @@
+version: "3.8"
+
+services:
+  cosmos-mi300x:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cosmos-mi300x:latest
+    container_name: cosmos-benchmark
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    group_add:
+      - video
+      - render
+    volumes:
+      - ${MODEL_DIR:-./models}:/models:ro
+      - ${OUTPUT_DIR:-./output}:/workspace/output
+      - ./scripts:/workspace/scripts:ro
+      - ./input:/workspace/input
+      - hf_cache:/workspace/hf_cache
+    environment:
+      HIP_VISIBLE_DEVICES: "0"
+      HSA_OVERRIDE_GFX_VERSION: "9.4.2"
+      PYTORCH_HIP_ALLOC_CONF: "garbage_collection_threshold:0.8,max_split_size_mb:512"
+      TOKENIZERS_PARALLELISM: "false"
+      TRANSFORMERS_VERBOSITY: "error"
+      DIFFUSERS_VERBOSITY: "error"
+      HF_HOME: "/workspace/hf_cache"
+    shm_size: "16gb"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    ipc: host
+    security_opt:
+      - seccomp:unconfined
+    working_dir: /workspace
+    command: bash -c "
+      python scripts/generate_input_image.py &&
+      python scripts/run_inference.py --model-dir /models --output-dir /workspace/output --precision both &&
+      python scripts/generate_report.py
+    "
+
+volumes:
+  hf_cache:
