@@ -1,0 +1,25 @@
+services:
+  cosmos-benchmark:
+    build: .
+    image: cosmos-rocm:latest
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    group_add:
+      - video
+      - render
+    ipc: host
+    security_opt:
+      - seccomp:unconfined
+    volumes:
+      - ./models:/workspace/models
+      - ./outputs:/workspace/outputs
+      - ./inputs:/workspace/inputs
+      - ./scripts:/workspace/scripts
+    environment:
+      - HIP_VISIBLE_DEVICES=0
+      - PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
+      - TOKENIZERS_PARALLELISM=false
+      - HF_TOKEN=${HF_TOKEN:-}
+      - HF_HOME=/workspace/models/hf_cache
+    command: ["python", "/workspace/scripts/run_benchmark.sh"]
