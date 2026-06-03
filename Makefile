@@ -1,8 +1,4 @@
-# IMAGE: The Docker image name and tag to build/run. Must be a pinned tag or digest.
-IMAGE ?= cosmos-rocm:6.1.2
-
-# HF_CACHE: Path to the Hugging Face model cache on the host, mounted into the container.
-#           Defaults to the standard HF cache location under the current user's home directory.
+IMAGE ?= cosmos-rocm:latest
 HF_CACHE ?= $(HOME)/.cache/huggingface
 
 .PHONY: build run test shell clean
