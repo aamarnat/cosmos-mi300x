@@ -1,0 +1,39 @@
+version: "3.8"
+
+services:
+  cosmos-rocm:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.rocm
+    image: cosmos-rocm:latest
+    container_name: cosmos-rocm-bench
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    ipc: host
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      - PYTORCH_ROCM_ARCH=gfx90a
+      - HSA_OVERRIDE_GFX_VERSION=9.0.0
+      - ROCR_VISIBLE_DEVICES=0
+      - HIP_VISIBLE_DEVICES=0
+      - HSA_ENABLE_SDMA=0
+      - GPU_MAX_HW_QUEUES=8
+      - TOKENIZERS_PARALLELISM=false
+      - HF_HOME=/workspace/huggingface
+      - PYTHONPATH=/workspace
+    volumes:
+      - ./workspace:/workspace/workspace
+      - ..:/workspace
+      - huggingface-cache:/workspace/huggingface
+    working_dir: /workspace
+    stdin_open: true
+    tty: true
+
+volumes:
+  huggingface-cache:
+    driver: local
