@@ -224,13 +224,34 @@ def check_5_timing(src: str):
             f"need at least {needed} for {len(mandated_stages)} stages"
         )
 
-    # Count torch.cuda.synchronize() — need at least 8 (2 per stage × 4 stages)
-    sync_calls = len(re.findall(r'torch\.cuda\.synchronize\(\)', src))
-    min_syncs = len(mandated_stages) * 2
-    if sync_calls < min_syncs:
+    # Verify torch.cuda.synchronize() appears before BOTH start and stop timing
+    # calls for each stage: check line-by-line that each t0_ and t1_ perf_counter
+    # call is immediately preceded by a synchronize call.
+    lines = _lines(src)
+    sync_before_perf = 0
+    perf_counter_lines = []
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if re.match(r't[01]_\w+\s*=\s*time\.perf_counter\(\)', stripped):
+            perf_counter_lines.append(i)
+            # Look backwards for the nearest non-blank, non-comment line
+            found_sync = False
+            for j in range(i - 1, max(i - 5, -1), -1):
+                prev = lines[j].strip()
+                if not prev or prev.startswith("#"):
+                    continue
+                if "torch.cuda.synchronize()" in prev:
+                    found_sync = True
+                break
+            if found_sync:
+                sync_before_perf += 1
+
+    min_syncs = len(mandated_stages) * 2  # 2 per stage (before start + before stop)
+    if sync_before_perf < min_syncs:
         issues.append(
-            f"torch.cuda.synchronize() called {sync_calls} times, "
-            f"need at least {min_syncs} (2 per stage × {len(mandated_stages)} stages)"
+            f"torch.cuda.synchronize() found before {sync_before_perf} of "
+            f"{len(perf_counter_lines)} perf_counter calls; "
+            f"need at least {min_syncs} (before both start and stop of each stage)"
         )
 
     record(5, not issues, "\n    ".join(issues) if issues else "")
@@ -238,6 +259,7 @@ def check_5_timing(src: str):
 
 def check_6_gpu_memory(src: str):
     """Verify peak and avg VRAM tracking for each stage."""
+    mandated_stages = ["load", "preprocess", "denoise", "postprocess"]
     issues = []
 
     # Check for peak memory mechanism (max_memory_allocated or a .peak property)
@@ -249,22 +271,43 @@ def check_6_gpu_memory(src: str):
     if not has_avg:
         issues.append("No average memory measurement found (.avg / .average)")
 
-    # Check for memory_allocated sampling mechanism
+    # Check for memory_allocated sampling mechanism (background thread or repeated calls)
     has_sampling = "torch.cuda.memory_allocated" in src or "memory_allocated" in src
     if not has_sampling:
         issues.append("No torch.cuda.memory_allocated() sampling mechanism found")
 
-    # Count VRAM metric fields in the result dict
-    # Look for result["xxx_vram_peak"], result["xxx_vram_avg"], etc.
-    vram_fields = re.findall(r'result\[[\'"]\w+_vram_(?:peak|avg)[\'"]', src)
-    mem_fields = re.findall(r'result\[[\'"]\w+_(?:memory|mem)_(?:peak|avg|average)[\'"]', src)
-    total_fields = len(vram_fields) + len(mem_fields)
+    # Count VRAM metric fields in the result dict per stage
+    # Look for result["<stage>_vram_peak"], result["<stage>_vram_avg"], etc.
+    all_vram_fields = re.findall(
+        r'result\[[\'"](\w+?)_(?:vram|memory|mem)_(?:peak|avg|average)[\'"]\]', src
+    )
+    # Also match the assignment pattern: result["xxx_vram_peak"] = ...
+    all_vram_assign = re.findall(
+        r'result\[[\'"](\w+?)_(?:vram|memory|mem)_(?:peak|avg|average)[\'"]\]\s*=', src
+    )
+
+    total_fields = len(all_vram_assign) if all_vram_assign else len(all_vram_fields)
 
     if total_fields < 8:
         issues.append(
-            f"Found {total_fields} VRAM metric fields in result dict, expected at least 8 "
-            f"(peak+avg × 4 stages). Fields found: {vram_fields + mem_fields}"
+            f"Found {total_fields} VRAM metric assignments in result dict, expected at least 8 "
+            f"(peak+avg × 4 stages)"
         )
+
+    # Check each mandated stage has both peak and avg
+    for stage in mandated_stages:
+        peak_pat = re.compile(
+            rf'result\[[\'\"]{stage}_(?:vram|memory|mem)_peak[\'\"]\]', re.IGNORECASE
+        )
+        avg_pat = re.compile(
+            rf'result\[[\'\"]{stage}_(?:vram|memory|mem)_(?:avg|average)[\'\"]\]', re.IGNORECASE
+        )
+        has_stage_peak = bool(peak_pat.search(src))
+        has_stage_avg = bool(avg_pat.search(src))
+        if not has_stage_peak:
+            issues.append(f"Stage '{stage}' missing peak VRAM metric in result dict")
+        if not has_stage_avg:
+            issues.append(f"Stage '{stage}' missing avg VRAM metric in result dict")
 
     record(6, not issues, "; ".join(issues) if issues else "")
 
@@ -339,7 +382,7 @@ def check_10_video_output(src: str):
         issues.append("No .mp4 file path found")
 
     # fps derived from dt
-    has_fps_calc = "1.0 / dt" in src or "1/dt" in src or "1.0/dt" in src
+    has_fps_calc = bool(re.search(r'1(?:\.0)?\s*/\s*dt', src))
     if not has_fps_calc:
         issues.append("fps = 1.0 / dt (or equivalent) not found")
 
