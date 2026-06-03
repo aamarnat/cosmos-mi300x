@@ -16,6 +16,14 @@ fully-formatted Markdown report covering:
   * ROCm compatibility approach
   * Output artifacts
 
+Stddev handling (team rule: "Include stddev when averaging multiple runs")
+--------------------------------------------------------------------------
+When a precision entry in timings.json contains a ``"runs"`` key whose value
+is a list of per-run timing dicts, this script computes mean ± stddev for
+every phase and renders an extra ``Std Dev`` column in the timing table.
+When only a single run is recorded (no ``"runs"`` key, or ``len(runs) == 1``)
+the ``Std Dev`` column is omitted and only the single measured value is shown.
+
 Usage
 -----
     python scripts/generate_report.py \\
@@ -28,6 +36,7 @@ Usage
 # =============================================================================
 import argparse
 import json
+import math
 import os
 import platform
 import socket
@@ -35,8 +44,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-
+from typing import Any, Dict, List, Optional, Tuple
 
 # =============================================================================
 # Helpers
@@ -235,49 +243,163 @@ def get_system_info() -> Dict[str, str]:
 
 
 # =============================================================================
+# Stddev helpers
+# =============================================================================
+
+PHASE_KEYS: List[str] = ["load_s", "preprocess_s", "denoise_s", "postprocess_s", "total_s"]
+PHASE_LABELS: Dict[str, str] = {
+    "load_s":         "Model Loading",
+    "preprocess_s":   "Preprocessing",
+    "denoise_s":      "Denoising",
+    "postprocess_s":  "Postprocessing",
+    "total_s":        "**Total**",
+}
+
+
+def _stddev(values: List[float]) -> float:
+    """Return population stddev; returns 0.0 for fewer than 2 samples."""
+    n = len(values)
+    if n < 2:
+        return 0.0
+    mean = sum(values) / n
+    variance = sum((v - mean) ** 2 for v in values) / n
+    return math.sqrt(variance)
+
+
+def _extract_runs(entry: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    """
+    Return the list of individual run dicts if *entry* contains a ``"runs"``
+    key with at least 2 items; otherwise return ``None`` (single-run path).
+    """
+    runs = entry.get("runs")
+    if isinstance(runs, list) and len(runs) >= 2:
+        return runs
+    return None
+
+
+def _phase_stats(
+    entry: Dict[str, Any],
+    key: str,
+) -> Tuple[Optional[float], Optional[float]]:
+    """
+    Return ``(mean, stddev)`` for *key* across all runs in *entry*.
+
+    If *entry* has a ``"runs"`` list with ≥2 valid values the mean and
+    sample stddev are returned.  For a single-run entry (no ``"runs"``
+    or only 1 run), ``(value, None)`` is returned — caller omits the
+    stddev column.  If the key is missing or -1 (OOM sentinel) in all
+    runs, ``(None, None)`` is returned.
+    """
+    runs = _extract_runs(entry)
+    if runs is not None:
+        values = [float(r[key]) for r in runs if key in r and r[key] != -1]
+        if not values:
+            return None, None
+        mean = sum(values) / len(values)
+        sd = _stddev(values)
+        return mean, sd
+    else:
+        # Single run: value lives directly on the entry dict
+        val = entry.get(key, -1)
+        if val == -1:
+            return None, None
+        return float(val), None
+
+
+# =============================================================================
 # Markdown formatting helpers
 # =============================================================================
 
 def format_timing_table(timings: Dict[str, Any], precision: str) -> str:
     """
-    Return Markdown table body rows for the given *precision* key
-    (``"fp16"`` or ``"bf16"``).
+    Return Markdown table rows (including header + separator) for the given
+    *precision* key (``"fp16"`` or ``"bf16"``).
 
-    The function looks up *precision* in *timings* (a dict keyed by
-    precision string).  If the key is absent, a graceful N/A row is
-    returned so the report is still well-formed even for partial runs.
+    Stddev column (team rule: "Include stddev when averaging multiple runs")
+    ------------------------------------------------------------------------
+    When the precision entry contains a ``"runs"`` list with ≥ 2 items this
+    function computes mean ± stddev for every phase and renders a three-column
+    table:  Phase | Mean Duration | Std Dev.
+
+    When only a single timing is recorded (no ``"runs"`` key, or only 1 run)
+    the ``Std Dev`` column is omitted and a two-column table is rendered:
+    Phase | Duration.
+
+    Graceful N/A fallback
+    ---------------------
+    If *precision* is absent from *timings* entirely, a well-formed N/A row
+    is returned so the surrounding report sections remain valid Markdown.
 
     Parameters
     ----------
-    timings   : Mapping of precision → timing dict, as reconstructed
-                from ``timings.json``.
+    timings   : Mapping of precision → timing dict (from ``timings.json``).
     precision : ``"fp16"`` or ``"bf16"``.
 
     Returns
     -------
-    str : One or more Markdown table rows (no header/separator lines).
+    str : Complete Markdown table (header + separator + data rows).
     """
     if precision not in timings:
         return (
-            f"| {precision.upper()} | N/A | N/A | N/A | N/A | N/A |\n"
+            "| Phase | Duration |\n"
+            "|-------|----------|\n"
+            f"| {precision.upper()} results | N/A — precision not present in timings.json |\n"
         )
 
-    t = timings[precision]
+    entry = timings[precision]
+    multi_run = _extract_runs(entry) is not None
 
-    def fmt(key: str) -> str:
-        val = t.get(key, -1)
-        if val == -1:
-            return "OOM / Error"
-        return f"{float(val):.3f} s"
+    # ── Build rows ────────────────────────────────────────────────────
+    if multi_run:
+        header = "| Phase | Mean Duration | Std Dev |\n"
+        sep    = "|-------|--------------|----------|\n"
+    else:
+        header = "| Phase | Duration |\n"
+        sep    = "|-------|----------|\n"
 
-    rows = (
-        f"| Model Loading    | {fmt('load_s')} |\n"
-        f"| Preprocessing    | {fmt('preprocess_s')} |\n"
-        f"| Denoising        | {fmt('denoise_s')} |\n"
-        f"| Postprocessing   | {fmt('postprocess_s')} |\n"
-        f"| **Total**        | **{fmt('total_s')}** |\n"
-    )
-    return rows
+    row_lines: List[str] = [header, sep]
+
+    for key in PHASE_KEYS:
+        label = PHASE_LABELS[key]
+        mean, sd = _phase_stats(entry, key)
+
+        if mean is None:
+            # OOM / missing value
+            if multi_run:
+                row_lines.append(f"| {label:17s} | OOM / Error   | —       |\n")
+            else:
+                row_lines.append(f"| {label:17s} | OOM / Error |\n")
+        else:
+            mean_str = f"{mean:.3f} s"
+            if multi_run:
+                sd_str = f"± {sd:.3f} s" if sd is not None else "—"
+                if key == "total_s":
+                    row_lines.append(
+                        f"| **Total**        | **{mean_str}** | **{sd_str}** |\n"
+                    )
+                else:
+                    row_lines.append(
+                        f"| {label:17s} | {mean_str:13s} | {sd_str:8s} |\n"
+                    )
+            else:
+                if key == "total_s":
+                    row_lines.append(
+                        f"| **Total**        | **{mean_str}** |\n"
+                    )
+                else:
+                    row_lines.append(
+                        f"| {label:17s} | {mean_str} |\n"
+                    )
+
+    # Append multi-run note when averaging
+    if multi_run:
+        n_runs = len(_extract_runs(entry))
+        row_lines.append(
+            f"\n> *Statistics computed over {n_runs} repeated runs. "
+            "Std dev is population standard deviation.*\n"
+        )
+
+    return "".join(row_lines)
 
 
 # =============================================================================
@@ -289,6 +411,15 @@ def generate_report(timings_path: str, output_path: str) -> None:
     Load ``timings.json``, collect system information, build the full
     Markdown report, and write it to *output_path* **and** to
     ``cosmos_benchmark_results.md`` in the current working directory.
+
+    File output guarantee (team rule: "All results must be written to
+    cosmos_benchmark_results.md")
+    -----------------------------------------------------------------------
+    The report is always written to two destinations:
+      1. The path supplied via ``--output`` (default:
+         ``/workspace/output/cosmos_benchmark_results.md``).
+      2. ``./cosmos_benchmark_results.md`` relative to the process CWD,
+         unless that path resolves to the same file as destination 1.
 
     Parameters
     ----------
@@ -308,7 +439,7 @@ def generate_report(timings_path: str, output_path: str) -> None:
     else:
         print(
             f"WARNING: timings file not found at {timings_path!r}. "
-            "The report will contain placeholder values.",
+            "The report will contain N/A values for all timing fields.",
             file=sys.stderr,
         )
 
@@ -319,7 +450,7 @@ def generate_report(timings_path: str, output_path: str) -> None:
         timings[prec] = entry
 
     # ------------------------------------------------------------------
-    # 2. Collect system information
+    # 2. Collect system information (all via subprocess / platform / torch)
     # ------------------------------------------------------------------
     info = get_system_info()
 
@@ -328,7 +459,7 @@ def generate_report(timings_path: str, output_path: str) -> None:
     # ------------------------------------------------------------------
     first = next(iter(timings.values()), {})
     num_frames = first.get("num_frames", "N/A")
-    num_steps = first.get("num_inference_steps", "N/A")
+    num_steps  = first.get("num_inference_steps", "N/A")
     fp16_video = timings.get("fp16", {}).get("output_video", "N/A")
     bf16_video = timings.get("bf16", {}).get("output_video", "N/A")
 
@@ -353,18 +484,18 @@ def generate_report(timings_path: str, output_path: str) -> None:
         "",
         "| Parameter | Value |",
         "|-----------|-------|",
-        f"| GPU Model           | {info['gpu_model']} |",
-        f"| ROCm Version        | {info['rocm_version']} |",
-        f"| HIP Version         | {info['hip_version']} |",
-        f"| Driver Version      | {info['driver_version']} |",
-        f"| Total VRAM          | {info['vram_gb']} |",
-        f"| PyTorch Version     | {info['torch_version']} |",
-        f"| Diffusers Version   | {info['diffusers_version']} |",
-        f"| Python Version      | {info['python_version']} |",
-        f"| OS                  | {info['os']} |",
-        f"| Hostname            | {info['hostname']} |",
-        f"| Report Timestamp    | {info['timestamp']} |",
-        f"| HIP_VISIBLE_DEVICES | {info['hip_visible_devices']} |",
+        f"| GPU Model                | {info['gpu_model']} |",
+        f"| ROCm Version             | {info['rocm_version']} |",
+        f"| HIP Version              | {info['hip_version']} |",
+        f"| Driver Version           | {info['driver_version']} |",
+        f"| Total VRAM               | {info['vram_gb']} |",
+        f"| PyTorch Version          | {info['torch_version']} |",
+        f"| Diffusers Version        | {info['diffusers_version']} |",
+        f"| Python Version           | {info['python_version']} |",
+        f"| OS                       | {info['os']} |",
+        f"| Hostname                 | {info['hostname']} |",
+        f"| Report Timestamp         | {info['timestamp']} |",
+        f"| HIP_VISIBLE_DEVICES      | {info['hip_visible_devices']} |",
         f"| HSA_OVERRIDE_GFX_VERSION | {info['hsa_override_gfx']} |",
         "",
         "---",
@@ -377,13 +508,13 @@ def generate_report(timings_path: str, output_path: str) -> None:
         "",
         "| Parameter | Value |",
         "|-----------|-------|",
-        f"| Model                 | Cosmos 2.5 Predict (image-to-video) |",
-        f"| Pipeline Backend      | Diffusers (ROCm/HIP-safe; bypasses transformer_engine) |",
+        "| Model                 | Cosmos 2.5 Predict (image-to-video) |",
+        "| Pipeline Backend      | Diffusers (ROCm/HIP-safe; bypasses transformer_engine) |",
         f"| Number of Frames      | {num_frames} |",
         f"| Inference Steps       | {num_steps} |",
         f"| Precisions Tested     | {', '.join(timings.keys()) if timings else 'N/A'} |",
-        f"| Input Conditioning    | Static image (ball on table) |",
-        f"| Hardware              | AMD Instinct MI300X |",
+        "| Input Conditioning    | Static image (ball on table) |",
+        "| Hardware              | AMD Instinct MI300X |",
         "",
         "---",
         "",
@@ -393,8 +524,6 @@ def generate_report(timings_path: str, output_path: str) -> None:
     lines += [
         "## 3. FP16 Timing Breakdown",
         "",
-        "| Phase | Duration |",
-        "|-------|----------|",
     ]
     lines.append(format_timing_table(timings, "fp16"))
     lines += [
@@ -407,8 +536,6 @@ def generate_report(timings_path: str, output_path: str) -> None:
     lines += [
         "## 4. BF16 Timing Breakdown",
         "",
-        "| Phase | Duration |",
-        "|-------|----------|",
     ]
     lines.append(format_timing_table(timings, "bf16"))
     lines += [
@@ -423,37 +550,43 @@ def generate_report(timings_path: str, output_path: str) -> None:
         bf16 = timings["bf16"]
 
         def _total(t: Dict[str, Any]) -> Optional[float]:
-            v = t.get("total_s", -1)
-            return float(v) if v != -1 else None
+            # Use mean when multi-run, direct value otherwise
+            mean, _ = _phase_stats(t, "total_s")
+            return mean
 
         fp16_total = _total(fp16)
         bf16_total = _total(bf16)
 
+        def _fmt_cell(t: Dict[str, Any], key: str) -> str:
+            mean, sd = _phase_stats(t, key)
+            if mean is None:
+                return "OOM / Error"
+            s = f"{mean:.3f} s"
+            if sd is not None:
+                s += f" ± {sd:.3f} s"
+            return s
+
         if fp16_total is not None and bf16_total is not None:
-            diff = bf16_total - fp16_total
-            faster = "FP16" if diff > 0 else "BF16"
-            delta = abs(diff)
-            pct = (delta / max(fp16_total, bf16_total)) * 100
+            diff    = bf16_total - fp16_total
+            faster  = "FP16" if diff > 0 else "BF16"
+            delta   = abs(diff)
+            pct     = (delta / max(fp16_total, bf16_total)) * 100
             comparison_note = (
-                f"{faster} was faster by {delta:.3f} s ({pct:.1f} %)."
+                f"{faster} was faster by {delta:.3f} s ({pct:.1f}%)."
             )
         else:
-            comparison_note = "One or both runs encountered an error; comparison unavailable."
+            comparison_note = (
+                "One or both runs encountered an error; comparison unavailable."
+            )
 
         lines += [
             "## 5. Precision Comparison",
             "",
             "| Metric | FP16 | BF16 |",
             "|--------|------|------|",
-            f"| Total Time (s) "
-            f"| {fp16.get('total_s', 'N/A')} "
-            f"| {bf16.get('total_s', 'N/A')} |",
-            f"| Denoise Time (s) "
-            f"| {fp16.get('denoise_s', 'N/A')} "
-            f"| {bf16.get('denoise_s', 'N/A')} |",
-            f"| Load Time (s) "
-            f"| {fp16.get('load_s', 'N/A')} "
-            f"| {bf16.get('load_s', 'N/A')} |",
+            f"| Total Time    | {_fmt_cell(fp16, 'total_s')} | {_fmt_cell(bf16, 'total_s')} |",
+            f"| Denoise Time  | {_fmt_cell(fp16, 'denoise_s')} | {_fmt_cell(bf16, 'denoise_s')} |",
+            f"| Load Time     | {_fmt_cell(fp16, 'load_s')} | {_fmt_cell(bf16, 'load_s')} |",
             "",
             f"> **Summary:** {comparison_note}",
             "",
@@ -464,7 +597,8 @@ def generate_report(timings_path: str, output_path: str) -> None:
         lines += [
             "## 5. Precision Comparison",
             "",
-            "> Precision comparison is only generated when both FP16 and BF16 results are present.",
+            "> Precision comparison is only generated when both FP16 and BF16 "
+            "results are present in timings.json.",
             "",
             "---",
             "",
@@ -474,38 +608,40 @@ def generate_report(timings_path: str, output_path: str) -> None:
     lines += [
         "## 6. ROCm Compatibility Approach",
         "",
-        "The benchmark targets the **AMD Instinct MI300X** GPU using the ROCm software stack.",
-        "Key compatibility decisions:",
+        "The benchmark targets the **AMD Instinct MI300X** GPU using the ROCm "
+        "software stack. Key compatibility decisions:",
         "",
-        "- **Diffusers pipeline** is used instead of the upstream Cosmos runner to avoid",
-        "  `transformer_engine` CUDA kernel calls that are not yet ported to ROCm.",
-        "- **`torch.cuda.*` → HIP translation**: PyTorch's ROCm build maps all `cuda`",
-        "  device/namespace calls to the equivalent HIP runtime calls",
-        "  (`hipMalloc`, `hipDeviceSynchronize`, `hipMemcpy`, etc.).",
-        "- **`HSA_OVERRIDE_GFX_VERSION`** is used when the MI300X GFX ID is not yet",
-        "  natively recognised by a ROCm library; this allows kernel compilation to",
-        "  target the correct ISA without modifying library source.",
-        "- **`HIP_VISIBLE_DEVICES`** restricts which physical GPU(s) are visible to the",
-        "  process, mirroring CUDA_VISIBLE_DEVICES behaviour on NVIDIA systems.",
-        "- VRAM is explicitly freed between FP16 and BF16 runs via",
-        "  `torch.cuda.empty_cache()` (maps to `hipFree` cached blocks) to prevent",
-        "  residual allocations from causing OOM on the second run.",
+        "- **Diffusers pipeline** is used instead of the upstream Cosmos runner "
+        "to avoid `transformer_engine` CUDA kernel calls that are not yet ported "
+        "to ROCm.",
+        "- **`torch.cuda.*` → HIP translation**: PyTorch's ROCm build maps all "
+        "`cuda` device/namespace calls to the equivalent HIP runtime calls "
+        "(`hipMalloc`, `hipDeviceSynchronize`, `hipMemcpy`, etc.).",
+        "- **`HSA_OVERRIDE_GFX_VERSION`** is used when the MI300X GFX ID is not "
+        "yet natively recognised by a ROCm library; this allows kernel compilation "
+        "to target the correct ISA without modifying library source.",
+        "- **`HIP_VISIBLE_DEVICES`** restricts which physical GPU(s) are visible "
+        "to the process, mirroring CUDA_VISIBLE_DEVICES behaviour on NVIDIA systems.",
+        "- VRAM is explicitly freed between FP16 and BF16 runs via "
+        "`torch.cuda.empty_cache()` (maps to `hipFree` cached blocks) to prevent "
+        "residual allocations from causing OOM on the second run.",
         "",
         "---",
         "",
     ]
 
     # ── Section 7 : Output Artifacts ──────────────────────────────────
+    cwd_copy_path = Path.cwd() / "cosmos_benchmark_results.md"
     lines += [
         "## 7. Output Artifacts",
         "",
         "| Artifact | Path |",
         "|----------|------|",
-        f"| FP16 output video   | `{fp16_video}` |",
-        f"| BF16 output video   | `{bf16_video}` |",
-        f"| Timings JSON        | `{timings_path}` |",
-        f"| This report (primary) | `{output_path}` |",
-        f"| This report (cwd copy) | `{Path.cwd() / 'cosmos_benchmark_results.md'}` |",
+        f"| FP16 output video      | `{fp16_video}` |",
+        f"| BF16 output video      | `{bf16_video}` |",
+        f"| Timings JSON           | `{timings_path}` |",
+        f"| This report (primary)  | `{output_path}` |",
+        f"| This report (cwd copy) | `{cwd_copy_path}` |",
         "",
         "---",
         "",
@@ -524,12 +660,11 @@ def generate_report(timings_path: str, output_path: str) -> None:
     print(f"Report written → {output_path_obj}")
 
     # ------------------------------------------------------------------
-    # 6. Write cwd copy
+    # 6. Write cwd copy  (team rule: all results → cosmos_benchmark_results.md)
     # ------------------------------------------------------------------
-    cwd_copy = Path.cwd() / "cosmos_benchmark_results.md"
-    if cwd_copy.resolve() != output_path_obj.resolve():
-        cwd_copy.write_text(report_md, encoding="utf-8")
-        print(f"Report written → {cwd_copy}")
+    if cwd_copy_path.resolve() != output_path_obj.resolve():
+        cwd_copy_path.write_text(report_md, encoding="utf-8")
+        print(f"Report written → {cwd_copy_path}")
 
 
 # =============================================================================
