@@ -1,9 +1,9 @@
 """
 cosmos_rocm/apex_compat.py
 ==========================
-Drop-in replacements for the ``apex.normalization`` API using
-``torch.nn.functional.rms_norm`` (PyTorch >= 2.4) or a manual
-numerically-equivalent fallback for older runtimes.
+
+ROCm-compatible drop-in replacements for ``apex.normalization.FusedRMSNorm``
+and ``apex.normalization.MixedFusedRMSNorm``.
 
 This module provides two public ``nn.Module`` classes that mirror the
 signatures of their apex counterparts:
@@ -11,51 +11,123 @@ signatures of their apex counterparts:
 * :class:`FusedRMSNorm`       — replaces ``apex.normalization.FusedRMSNorm``
 * :class:`MixedFusedRMSNorm`  — replaces ``apex.normalization.MixedFusedRMSNorm``
 
-Two convenience namespace objects (:data:`_apex_normalization` and
+Two convenience namespace objects (:data:`_ApexNormalization` and
 :data:`apex`) expose the classes through attribute-style access so that
 import shims can do::
 
     import cosmos_rocm.apex_compat as apex
     norm = apex.normalization.FusedRMSNorm(hidden_size)
 
-Kernel replacement policy
---------------------------
-When ``torch.nn.functional.rms_norm`` is present (PyTorch >= 2.4) it is
-used unconditionally — on ROCm that call dispatches to the optimised
-MIOpen / composable-kernel RMS-norm kernel, matching or exceeding the
-throughput of the apex CUDA fused kernel.
+Kernel replacement (team rule — document every replacement)
+-----------------------------------------------------------
+BEFORE::
 
-When the function is absent (PyTorch < 2.4), the manual fallback::
+    from apex.normalization import FusedRMSNorm   # CUDA-only fused kernel
 
-    x = x.float()
-    variance = x.pow(2).mean(-1, keepdim=True)
-    x = x * torch.rsqrt(variance + eps)
-    if weight is not None:
-        x = x * weight
-    x = x.to(orig_dtype)
+AFTER::
 
-is used.  It is numerically equivalent to the optimised path to within
-floating-point rounding differences introduced by the dtype cast.
+    from cosmos_rocm.apex_compat import FusedRMSNorm
+    # Uses torch.nn.functional.rms_norm (PyTorch >= 2.4) which maps to
+    # optimised ROCm/HIP kernels (MIOpen / composable-kernel).
+    # Falls back to a manual float32 implementation on older PyTorch.
 
 Error-propagation policy
 -------------------------
 No ``try / except`` block wraps any tensor operation or kernel call.
 HIP / CUDA errors propagate naturally to the caller exactly as the
 underlying runtime emits them.
+
+Numerical correctness
+----------------------
+The manual fallback upcasts to ``float32`` for the variance computation
+to avoid fp16 / bf16 precision loss, then casts the result back to the
+original dtype.
 """
 
 from __future__ import annotations
 
-from typing import Union
+import logging
+import warnings
+from typing import Tuple, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 # ---------------------------------------------------------------------------
+# Logger
+# ---------------------------------------------------------------------------
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
 # Detect whether torch.nn.functional.rms_norm is available (PyTorch >= 2.4).
 # ---------------------------------------------------------------------------
-_HAS_TORCH_RMS_NORM: bool = hasattr(F, "rms_norm")
+_HAS_NATIVE_RMS_NORM: bool = hasattr(F, "rms_norm")
+
+if _HAS_NATIVE_RMS_NORM:
+    logger.info(
+        "torch.nn.functional.rms_norm detected (PyTorch >= 2.4). "
+        "FusedRMSNorm will use the native optimised kernel path."
+    )
+else:
+    logger.info(
+        "torch.nn.functional.rms_norm NOT detected (PyTorch < 2.4). "
+        "FusedRMSNorm will use the manual float32 fallback path."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Manual fallback implementation
+# ---------------------------------------------------------------------------
+
+
+def _manual_rms_norm(
+    x: torch.Tensor,
+    normalized_shape: Tuple[int, ...],
+    weight: Union[torch.Tensor, None],
+    eps: float,
+) -> torch.Tensor:
+    """Compute RMS normalisation without ``torch.nn.functional.rms_norm``.
+
+    This is the manual fallback used when ``torch.nn.functional.rms_norm``
+    is unavailable (PyTorch < 2.4).
+
+    Numerical correctness (team rule)
+    ----------------------------------
+    The input is upcast to ``float32`` for the variance computation to
+    avoid fp16 / bf16 precision loss.  The result is cast back to the
+    original input dtype before returning.
+
+    HIP error surfacing (team rule)
+    --------------------------------
+    This function does **not** wrap any tensor operation in a bare
+    ``try / except``.  Any HIP / CUDA runtime errors propagate naturally
+    to the caller.
+
+    Parameters
+    ----------
+    x : torch.Tensor
+        Input tensor.
+    normalized_shape : tuple[int, ...]
+        Shape of the dimensions to normalise over (unused in the
+        computation itself, kept for API symmetry with ``F.rms_norm``).
+    weight : torch.Tensor or None
+        Optional learnable scale parameter.
+    eps : float
+        Small constant for numerical stability.
+
+    Returns
+    -------
+    torch.Tensor
+        RMS-normalised tensor with the same shape and dtype as *x*.
+    """
+    input_dtype = x.dtype
+    x = x.to(torch.float32)
+    variance = x.pow(2).mean(-1, keepdim=True)
+    x = x * torch.rsqrt(variance + eps)
+    if weight is not None:
+        x = x * weight.float()
+    return x.to(input_dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -71,19 +143,31 @@ class FusedRMSNorm(nn.Module):
     optimised MIOpen / composable-kernel RMS-norm kernel.  On older
     runtimes a numerically equivalent manual computation is used instead.
 
-    Kernel replacement
-    ------------------
-    Before (apex)::
+    Kernel replacement (team rule — document every replacement)
+    -----------------------------------------------------------
+    BEFORE (apex — CUDA-only fused kernel)::
 
         from apex.normalization import FusedRMSNorm
         norm = FusedRMSNorm(hidden_size, eps=1e-6)
         y = norm(x)
 
-    After (this shim)::
+    AFTER (this shim — torch native / manual fallback)::
 
         from cosmos_rocm.apex_compat import FusedRMSNorm
         norm = FusedRMSNorm(hidden_size, eps=1e-6)
         y = norm(x)   # uses F.rms_norm when available (PyTorch >= 2.4)
+
+    Attributes
+    ----------
+    normalized_shape : tuple[int, ...]
+        Shape of the dimensions over which RMS is computed.
+    eps : float
+        Small constant for numerical stability.
+    elementwise_affine : bool
+        Whether a learnable per-element scale is applied.
+    weight : nn.Parameter or None
+        Learnable scale of shape ``normalized_shape``, initialised to ones.
+        ``None`` when *elementwise_affine* is ``False``.
 
     Parameters
     ----------
@@ -100,17 +184,11 @@ class FusedRMSNorm(nn.Module):
         ``weight`` of shape *normalized_shape* is registered.  When
         ``False`` no learnable parameters are created and the output is
         simply the RMS-normalised input.
-
-    Attributes
-    ----------
-    weight : nn.Parameter or None
-        Learnable scale of shape ``normalized_shape``, initialised to ones.
-        ``None`` when *elementwise_affine* is ``False``.
     """
 
     def __init__(
         self,
-        normalized_shape: Union[int, tuple],
+        normalized_shape: Union[int, Tuple[int, ...]],
         eps: float = 1e-6,
         elementwise_affine: bool = True,
     ) -> None:
@@ -119,7 +197,7 @@ class FusedRMSNorm(nn.Module):
         # Normalise to tuple, matching torch.nn.LayerNorm convention.
         if isinstance(normalized_shape, int):
             normalized_shape = (normalized_shape,)
-        self.normalized_shape: tuple = tuple(normalized_shape)
+        self.normalized_shape: Tuple[int, ...] = tuple(normalized_shape)
         self.eps: float = eps
         self.elementwise_affine: bool = elementwise_affine
 
@@ -135,41 +213,36 @@ class FusedRMSNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Apply RMS normalisation to *x*.
 
+        Two code paths are available:
+
+        * **PyTorch >= 2.4** — ``torch.nn.functional.rms_norm`` is used
+          directly.  On ROCm this maps to the optimised composable-kernel
+          RMS-norm kernel (hipified from the CUDA fused kernel).
+        * **PyTorch < 2.4** — ``_manual_rms_norm`` fallback: cast to
+          ``float32``, compute the variance, multiply by the reciprocal
+          square root, optionally scale by ``self.weight``, then cast back
+          to the original dtype.
+
+        HIP / CUDA errors propagate without interception.
+
         Parameters
         ----------
         x : torch.Tensor
-            Input tensor of any shape whose trailing dimensions match
+            Input tensor whose trailing dimensions match
             ``self.normalized_shape``.
 
         Returns
         -------
         torch.Tensor
             RMS-normalised tensor of the same shape and dtype as *x*.
-
-        Implementation notes
-        --------------------
-        * **PyTorch >= 2.4** — ``torch.nn.functional.rms_norm`` is used
-          directly.  On ROCm this maps to the optimised composable-kernel
-          RMS-norm kernel (hipified from the CUDA fused kernel).
-        * **PyTorch < 2.4** — manual fallback: cast to ``float32``,
-          compute the variance, multiply by the reciprocal square root,
-          optionally scale by ``self.weight``, then cast back to the
-          original dtype.
-
-        HIP / CUDA errors propagate without interception.
         """
-        if _HAS_TORCH_RMS_NORM:
-            # Optimised path — maps to ROCm composable-kernel on AMD GPUs.
+        if _HAS_NATIVE_RMS_NORM:
+            # PREFER HIPIFIED OPERATOR (team rule): this maps to the
+            # optimised ROCm composable-kernel on AMD GPUs.
             return F.rms_norm(x, self.normalized_shape, self.weight, self.eps)
 
-        # Manual fallback for PyTorch < 2.4.
-        orig_dtype = x.dtype
-        x = x.float()  # upcast for numerical stability
-        variance = x.pow(2).mean(-1, keepdim=True)
-        x = x * torch.rsqrt(variance + self.eps)
-        if self.weight is not None:
-            x = x * self.weight.float()
-        return x.to(orig_dtype)
+        # FALLBACK: manual computation for PyTorch < 2.4.
+        return _manual_rms_norm(x, self.normalized_shape, self.weight, self.eps)
 
     # ------------------------------------------------------------------
     # extra_repr
@@ -178,10 +251,19 @@ class FusedRMSNorm(nn.Module):
     def extra_repr(self) -> str:
         """Return a concise string describing the layer's configuration."""
         return (
-            f"normalized_shape={self.normalized_shape}, "
+            f"{self.normalized_shape}, "
             f"eps={self.eps}, "
             f"elementwise_affine={self.elementwise_affine}"
         )
+
+    # ------------------------------------------------------------------
+    # reset_parameters
+    # ------------------------------------------------------------------
+
+    def reset_parameters(self) -> None:
+        """Re-initialise learnable parameters to their default values."""
+        if self.weight is not None:
+            torch.nn.init.ones_(self.weight)
 
 
 # ---------------------------------------------------------------------------
@@ -190,22 +272,24 @@ class FusedRMSNorm(nn.Module):
 
 
 class MixedFusedRMSNorm(FusedRMSNorm):
-    """Mixed-precision RMS LayerNorm — drop-in for
+    """Mixed-precision RMS LayerNorm — drop-in replacement for
     ``apex.normalization.MixedFusedRMSNorm``.
 
     apex's ``MixedFusedRMSNorm`` stores the weight in ``float32`` while
-    accepting lower-precision inputs; the SDPA / ``F.rms_norm`` path in
-    the parent class already handles mixed precision naturally through
-    PyTorch's type-promotion rules, so no additional logic is needed here.
+    accepting lower-precision inputs.  Our :class:`FusedRMSNorm` already
+    handles mixed precision correctly — ``F.rms_norm`` uses PyTorch's
+    type-promotion rules, and the manual fallback explicitly upcasts to
+    ``float32`` — so this subclass inherits everything without
+    modification.
 
     Kernel replacement
     ------------------
-    Before (apex)::
+    BEFORE::
 
         from apex.normalization import MixedFusedRMSNorm
         norm = MixedFusedRMSNorm(hidden_size)
 
-    After (this shim)::
+    AFTER::
 
         from cosmos_rocm.apex_compat import MixedFusedRMSNorm
         norm = MixedFusedRMSNorm(hidden_size)   # identical interface
@@ -220,7 +304,7 @@ class MixedFusedRMSNorm(FusedRMSNorm):
 
 
 class _ApexNormalization:
-    """Namespace mirroring ``apex.normalization``.
+    """Namespace object that mimics the ``apex.normalization`` module.
 
     Allows import shims to expose the replacement classes through the same
     dotted-attribute path that application code already uses::
@@ -234,7 +318,7 @@ class _ApexNormalization:
 
 
 class _ApexModule:
-    """Top-level namespace mirroring the ``apex`` package.
+    """Top-level namespace object that mimics the ``apex`` package.
 
     Provides attribute-style access to the ``normalization`` sub-namespace::
 
@@ -251,3 +335,16 @@ class _ApexModule:
 
 #: Singleton providing ``apex.normalization.*`` attribute-style access.
 apex = _ApexModule()
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+__all__ = ["FusedRMSNorm", "MixedFusedRMSNorm", "apex"]
+
+logger.debug(
+    "cosmos_rocm.apex_compat loaded successfully. "
+    "Exports: %s. Native rms_norm: %s.",
+    __all__,
+    _HAS_NATIVE_RMS_NORM,
+)
