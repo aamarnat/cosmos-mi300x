@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Generate a synthetic input image: a red ball resting on a wooden table."""
+"""Generate a synthetic input image for video-generation smoke tests.
+
+Creates a 1280x704 PNG of a red ball sitting on a wooden table –
+a simple, deterministic scene that downstream models can animate.
+"""
 
 import argparse
 import math
@@ -9,109 +13,116 @@ from PIL import Image, ImageDraw, ImageFilter
 
 
 def create_ball_on_table(
-    width=1280,
-    height=704,
-    output_path="inputs/ball_on_table.png",
-):
-    """Create and save a synthetic scene of a red ball on a wooden table."""
+    width: int = 1280,
+    height: int = 704,
+    output_path: str = "inputs/ball_on_table.png",
+) -> str:
+    """Render a red ball on a wooden table and save as PNG.
+
+    Parameters
+    ----------
+    width : int
+        Image width in pixels.
+    height : int
+        Image height in pixels.
+    output_path : str
+        Destination file path.
+
+    Returns
+    -------
+    str
+        The absolute path of the saved image.
+    """
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
     img = Image.new("RGB", (width, height))
     draw = ImageDraw.Draw(img)
 
-    # --- Sky / background gradient (top half) ---
     mid_y = height // 2
-    sky_top = (135, 206, 235)      # sky blue
-    sky_bottom = (200, 230, 255)   # lighter near horizon
+
+    # -- sky / background gradient (top half) --------------------------------
     for y in range(mid_y):
-        t = y / max(mid_y - 1, 1)
-        r = int(sky_top[0] + (sky_bottom[0] - sky_top[0]) * t)
-        g = int(sky_top[1] + (sky_bottom[1] - sky_top[1]) * t)
-        b = int(sky_top[2] + (sky_bottom[2] - sky_top[2]) * t)
+        ratio = y / mid_y
+        r = int(135 + (200 - 135) * ratio)
+        g = int(206 + (220 - 206) * ratio)
+        b = int(235 + (240 - 235) * ratio)
         draw.line([(0, y), (width, y)], fill=(r, g, b))
 
-    # --- Warm wood-brown table surface (bottom half) with gradient ---
-    table_top_color = (160, 100, 50)
-    table_bottom_color = (100, 60, 20)
+    # -- table surface (bottom half) -----------------------------------------
     for y in range(mid_y, height):
-        t = (y - mid_y) / max(height - mid_y - 1, 1)
-        r = int(table_top_color[0] + (table_bottom_color[0] - table_top_color[0]) * t)
-        g = int(table_top_color[1] + (table_bottom_color[1] - table_top_color[1]) * t)
-        b = int(table_top_color[2] + (table_bottom_color[2] - table_top_color[2]) * t)
+        ratio = (y - mid_y) / (height - mid_y)
+        r = int(139 + (101 - 139) * ratio)
+        g = int(90 + (67 - 90) * ratio)
+        b = int(43 + (33 - 43) * ratio)
         draw.line([(0, y), (width, y)], fill=(r, g, b))
 
-    # --- Table edge highlight ---
-    edge_rect = [(0, mid_y - 4), (width, mid_y + 4)]
-    draw.rectangle(edge_rect, fill=(210, 160, 90))
+    # -- table edge highlight ------------------------------------------------
+    draw.rectangle(
+        [(0, mid_y - 2), (width, mid_y + 2)],
+        fill=(160, 110, 60),
+    )
 
-    # --- Ball parameters ---
-    ball_radius = min(width, height) // 6
-    ball_cx = width // 2
-    ball_cy = mid_y - ball_radius + ball_radius // 4
-
-    # --- Shadow (separate RGBA image, blurred, then composited) ---
-    shadow_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    shadow_draw = ImageDraw.Draw(shadow_layer)
-    shadow_offset_x = ball_radius // 5
-    shadow_scale_y = 0.35
-    shadow_rx = int(ball_radius * 1.1)
-    shadow_ry = int(ball_radius * shadow_scale_y)
-    shadow_cx = ball_cx + shadow_offset_x
-    shadow_cy = mid_y
+    # -- ball shadow ---------------------------------------------------------
+    shadow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    shadow_draw = ImageDraw.Draw(shadow)
+    shadow_cx = width // 2 + 10
+    shadow_cy = mid_y + 10
+    shadow_rx, shadow_ry = 60, 18
     shadow_draw.ellipse(
         [
             (shadow_cx - shadow_rx, shadow_cy - shadow_ry),
             (shadow_cx + shadow_rx, shadow_cy + shadow_ry),
         ],
-        fill=(30, 15, 5, 160),
+        fill=(0, 0, 0, 120),
     )
-    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(12))
-    img = img.convert("RGBA")
-    img.alpha_composite(shadow_layer)
-    img = img.convert("RGB")
-    draw = ImageDraw.Draw(img)
+    shadow = shadow.filter(ImageFilter.GaussianBlur(12))
+    img.paste(
+        Image.composite(shadow, Image.new("RGBA", img.size, (0, 0, 0, 0)), shadow),
+        (0, 0),
+        shadow,
+    )
 
-    # --- Red sphere with radial gradient simulation ---
-    base_red = (200, 30, 30)
-    highlight_red = (255, 120, 100)
-    for r in range(ball_radius, 0, -1):
-        norm = r / ball_radius          # 1.0 at edge, ~0 at centre
-        tr = 1.0 - norm                 # highlight factor
-        color = (
-            int(base_red[0] + (highlight_red[0] - base_red[0]) * tr),
-            int(base_red[1] + (highlight_red[1] - base_red[1]) * tr),
-            int(base_red[2] + (highlight_red[2] - base_red[2]) * tr),
-        )
+    # -- red sphere with radial gradient simulation --------------------------
+    ball_cx = width // 2
+    ball_cy = mid_y - 50
+    ball_r = 50
+
+    for r in range(ball_r, 0, -1):
+        norm = r / ball_r
+        highlight = int(60 * (1 - norm))
+        red = min(255, 200 + highlight)
+        green = int(30 * (1 - norm))
+        blue = int(30 * (1 - norm))
         draw.ellipse(
             [
                 (ball_cx - r, ball_cy - r),
                 (ball_cx + r, ball_cy + r),
             ],
-            fill=color,
+            fill=(red, green, blue),
         )
 
-    # --- Specular highlight ---
-    spec_rx = ball_radius // 5
-    spec_ry = ball_radius // 8
-    spec_cx = ball_cx - ball_radius // 4
-    spec_cy = ball_cy - ball_radius // 3
+    # -- specular highlight --------------------------------------------------
+    spec_cx = ball_cx - 15
+    spec_cy = ball_cy - 18
+    spec_rx, spec_ry = 10, 7
     draw.ellipse(
         [
             (spec_cx - spec_rx, spec_cy - spec_ry),
             (spec_cx + spec_rx, spec_cy + spec_ry),
         ],
-        fill=(255, 230, 220),
+        fill=(255, 255, 255),
     )
 
-    # --- Save ---
-    img.save(output_path, "PNG")
+    img.save(output_path)
+    abs_path = os.path.abspath(output_path)
     size_kb = os.path.getsize(output_path) / 1024
-    print(f"Saved: {output_path}  ({size_kb:.1f} KB)")
+    print(f"Saved {abs_path}  ({size_kb:.1f} KB)")
+    return abs_path
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Generate a synthetic ball-on-table PNG image."
+        description="Generate a synthetic ball-on-table input image.",
     )
     parser.add_argument(
         "--output",
