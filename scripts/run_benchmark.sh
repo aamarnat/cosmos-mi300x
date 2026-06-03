@@ -13,6 +13,12 @@ echo "Image:  $IMAGE"
 echo "Output: $OUTPUT_DIR"
 echo ""
 
+# Validate that model directory exists before attempting inference
+if [ ! -d "$MODEL_DIR" ]; then
+    echo "ERROR: Model directory not found: $MODEL_DIR. Please download model weights first." >&2
+    exit 1
+fi
+
 # Create input image if it doesn't exist
 if [ ! -f "$IMAGE" ]; then
     echo "Creating input image..."
@@ -20,25 +26,34 @@ if [ ! -f "$IMAGE" ]; then
 fi
 
 echo "--- Running BF16 inference ---"
+START=$(date +%s)
 python "$SCRIPTS_DIR/run_inference.py" \
     --model-dir "$MODEL_DIR" \
     --image "$IMAGE" \
     --output-dir "$OUTPUT_DIR" \
     --precision bf16
+END=$(date +%s)
+echo "BF16 inference completed in $((END - START)) seconds"
 
 echo ""
 echo "--- Running FP16 inference ---"
+START=$(date +%s)
 python "$SCRIPTS_DIR/run_inference.py" \
     --model-dir "$MODEL_DIR" \
     --image "$IMAGE" \
     --output-dir "$OUTPUT_DIR" \
     --precision fp16
+END=$(date +%s)
+echo "FP16 inference completed in $((END - START)) seconds"
 
 echo ""
 echo "--- Generating benchmark report ---"
+START=$(date +%s)
 python "$SCRIPTS_DIR/generate_report.py" \
     --output-dir "$OUTPUT_DIR" \
     --report-path "$OUTPUT_DIR/../cosmos_benchmark_results.md"
+END=$(date +%s)
+echo "Report generation completed in $((END - START)) seconds"
 
 echo ""
 echo "=== Benchmark complete! See cosmos_benchmark_results.md ==="
