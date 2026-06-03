@@ -257,12 +257,20 @@ PHASE_LABELS: Dict[str, str] = {
 
 
 def _stddev(values: List[float]) -> float:
-    """Return population stddev; returns 0.0 for fewer than 2 samples."""
+    """Return *sample* standard deviation (Bessel-corrected, ``n-1``).
+
+    Sample stddev is the correct choice when averaging a finite number
+    of benchmark runs — the runs are a *sample* of all possible runs,
+    and we want an unbiased estimate of the true variation.
+
+    Returns 0.0 when fewer than 2 values are provided (stddev is
+    undefined for a single observation).
+    """
     n = len(values)
     if n < 2:
         return 0.0
     mean = sum(values) / n
-    variance = sum((v - mean) ** 2 for v in values) / n
+    variance = sum((v - mean) ** 2 for v in values) / (n - 1)
     return math.sqrt(variance)
 
 
@@ -396,7 +404,7 @@ def format_timing_table(timings: Dict[str, Any], precision: str) -> str:
         n_runs = len(_extract_runs(entry))
         row_lines.append(
             f"\n> *Statistics computed over {n_runs} repeated runs. "
-            "Std dev is population standard deviation.*\n"
+            "Std dev is sample standard deviation (Bessel-corrected, n−1).*\n"
         )
 
     return "".join(row_lines)
@@ -661,8 +669,29 @@ def generate_report(timings_path: str, output_path: str) -> None:
 
     # ------------------------------------------------------------------
     # 6. Write cwd copy  (team rule: all results → cosmos_benchmark_results.md)
+    #
+    # Deduplication: skip the cwd copy when it would overwrite the
+    # primary output.  We compare by inode (os.stat) rather than
+    # Path.resolve() alone because resolve() can be fooled by bind
+    # mounts that share the same path prefix but different mount
+    # points.  Inode comparison handles symlinks, hard links, and bind
+    # mounts correctly.
     # ------------------------------------------------------------------
-    if cwd_copy_path.resolve() != output_path_obj.resolve():
+    def _same_file(a: Path, b: Path) -> bool:
+        """Return True if *a* and *b* refer to the same file on disk."""
+        try:
+            # os.path.samefile compares device + inode — handles
+            # symlinks, hardlinks, and bind mounts correctly.
+            return os.path.samefile(a, b)
+        except (OSError, ValueError):
+            # Fall back to resolved-path comparison when stat fails
+            # (e.g. the file does not exist yet).
+            try:
+                return a.resolve() == b.resolve()
+            except OSError:
+                return str(a) == str(b)
+
+    if not _same_file(cwd_copy_path, output_path_obj):
         cwd_copy_path.write_text(report_md, encoding="utf-8")
         print(f"Report written → {cwd_copy_path}")
 

@@ -21,3 +21,6 @@ venv/
 # OS artifacts
 .DS_Store
 Thumbs.db
+
+# Generated benchmark reports (runtime output, never commit measured results)
+cosmos_benchmark_results.md
