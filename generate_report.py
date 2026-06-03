@@ -195,20 +195,40 @@ def collect_errors(timing_results: dict) -> str | None:
 
     # Top-level errors dict (from run_benchmark.py)
     top_errors = timing_results.get("errors", {})
-    for precision, err in top_errors.items():
-        if err:
-            issues.append(f"**{precision.upper()} run failed:**\n  ```\n  {err.strip()}\n  ```")
+    if isinstance(top_errors, dict):
+        for precision, err in top_errors.items():
+            if err:
+                err_str = err.strip() if isinstance(err, str) else str(err)
+                issues.append(f"**{precision.upper()} run failed:**\n  ```\n  {err_str}\n  ```")
 
-    # Per-precision result dicts
+    # Build a lookup from precision label -> result dict.
+    # run_benchmark.py stores results in a "results" list; we also accept
+    # flat "bf16"/"fp16" top-level keys.
+    per_precision: dict[str, dict] = {}
     for precision in ("bf16", "fp16"):
-        res = timing_results.get(precision) or timing_results.get("results", {})
-        if isinstance(res, dict) and "error" in res:
+        if precision in timing_results and isinstance(timing_results[precision], dict):
+            per_precision[precision] = timing_results[precision]
+
+    if not per_precision:
+        results_list = timing_results.get("results", [])
+        if isinstance(results_list, list):
+            for r in results_list:
+                if isinstance(r, dict):
+                    prec = r.get("precision", "")
+                    if prec in ("bf16", "fp16"):
+                        per_precision[prec] = r
+
+    # Scan each per-precision result dict for error / warnings / fallbacks
+    for precision in ("bf16", "fp16"):
+        res = per_precision.get(precision)
+        if res is None:
+            continue
+        if "error" in res:
             issues.append(f"**{precision.upper()} result error:** {res['error']}")
-        if isinstance(res, dict):
-            for warn in res.get("warnings", []):
-                issues.append(f"**{precision.upper()} warning:** {warn}")
-            for fb in res.get("fallbacks", []):
-                issues.append(f"**{precision.upper()} fallback:** {fb}")
+        for warn in res.get("warnings", []):
+            issues.append(f"**{precision.upper()} warning:** {warn}")
+        for fb in res.get("fallbacks", []):
+            issues.append(f"**{precision.upper()} fallback:** {fb}")
 
     # Also scan top-level warnings / fallbacks
     for warn in timing_results.get("warnings", []):
