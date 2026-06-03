@@ -47,7 +47,10 @@ echo ""
 # Step [1/3]: Build Docker image
 # ---------------------------------------------------------------------------
 echo "[1/3] Building Docker image cosmos-rocm:latest ..."
-docker build -t cosmos-rocm:latest "${SCRIPT_DIR}"
+if ! docker build -t cosmos-rocm:latest "${SCRIPT_DIR}"; then
+  echo "[ERROR] Docker build failed. Check the Dockerfile and build context." >&2
+  exit 1
+fi
 echo "[OK] Docker image built successfully."
 echo ""
 
@@ -55,7 +58,11 @@ echo ""
 # Step [2/3]: Run benchmark via docker-compose
 # ---------------------------------------------------------------------------
 echo "[2/3] Running benchmark (this may take several minutes) ..."
-WEIGHTS_PATH="${WEIGHTS_PATH}" docker-compose -f "${SCRIPT_DIR}/docker-compose.yml" run --rm cosmos-benchmark
+if ! WEIGHTS_PATH="${WEIGHTS_PATH}" docker-compose -f "${SCRIPT_DIR}/docker-compose.yml" run --rm cosmos-benchmark; then
+  echo "[ERROR] Benchmark container exited with a non-zero status." >&2
+  echo "[ERROR] Check the container logs above for details." >&2
+  exit 1
+fi
 echo "[OK] Benchmark container exited successfully."
 echo ""
 
@@ -67,7 +74,9 @@ echo "--------------------------------------------------------"
 if [[ -f "${SCRIPT_DIR}/cosmos_benchmark_results.md" ]]; then
   cat "${SCRIPT_DIR}/cosmos_benchmark_results.md"
 else
-  echo "[WARN] Report file not found at ${SCRIPT_DIR}/cosmos_benchmark_results.md" >&2
+  echo "[ERROR] Report file not found at ${SCRIPT_DIR}/cosmos_benchmark_results.md" >&2
+  echo "[ERROR] The benchmark may have failed to produce output." >&2
+  exit 1
 fi
 echo "--------------------------------------------------------"
 echo ""
