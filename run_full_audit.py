@@ -7,6 +7,9 @@ End-to-end audit script:
 4. Generate /workspace/Cosmos/audit/AUDIT_COMPLETE.md
 
 Designed to be idempotent: safe to re-run.
+
+Step 4 is delegated to generate_audit_md.py so that the markdown generation
+logic lives in one place and can be invoked independently.
 """
 
 import os
@@ -15,6 +18,9 @@ import subprocess
 import sys
 from collections import defaultdict
 from datetime import date
+
+# Step-4 logic lives here; import it so there is a single source of truth.
+import generate_audit_md
 
 REPO_URL = "https://github.com/NVIDIA/Cosmos.git"
 COSMOS_ROOT = "/workspace/Cosmos"
@@ -148,97 +154,11 @@ def run_greps():
 
 # ---------------------------------------------------------------------------
 # Step 4 – Parse & generate AUDIT_COMPLETE.md
+# Delegated entirely to generate_audit_md so the logic lives in one place.
 # ---------------------------------------------------------------------------
 
-def read_commit_info_file() -> str:
-    path = os.path.join(AUDIT_DIR, "_commit_info.txt")
-    try:
-        with open(path) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    return line
-    except FileNotFoundError:
-        pass
-    return "unknown"
-
-
-def parse_hits_file(filename: str) -> dict:
-    path = os.path.join(AUDIT_DIR, filename)
-    hits: dict = defaultdict(int)
-    try:
-        with open(path, errors="replace") as f:
-            for line in f:
-                line = line.rstrip("\n")
-                if not line.strip():
-                    continue
-                colon_idx = line.find(":")
-                if colon_idx == -1:
-                    hits[line.strip()] += 1
-                else:
-                    filepath = line[:colon_idx].strip()
-                    if filepath:
-                        hits[filepath] += 1
-    except FileNotFoundError:
-        pass
-    return dict(hits)
-
-
-def format_section(heading: str, hits: dict) -> str:
-    n = len(hits)
-    lines = [f"## {heading} hits: {n} files"]
-    for filepath in sorted(hits.keys()):
-        count = hits[filepath]
-        lines.append(f"- `{filepath}` ({count} hit{'s' if count != 1 else ''})")
-    lines.append("")
-    return "\n".join(lines)
-
-
-def check_planner_spec() -> list:
-    items = []
-    for rel_path in PLANNER_SPEC_FILES:
-        full_path = os.path.join(COSMOS_ROOT, rel_path)
-        exists = os.path.isfile(full_path)
-        checkbox = "[x]" if exists else "[ ]"
-        status = "EXISTS" if exists else "MISSING"
-        items.append(f"- {checkbox} `{rel_path}` — {status}")
-    return items
-
-
 def generate_markdown():
-    commit_hash = read_commit_info_file()
-    today = date.today().strftime("%Y-%m-%d")
-
-    md_lines = [
-        "# Ground-Truth CUDA Audit",
-        f"Cosmos commit: {commit_hash}",
-        f"Date: {today}",
-        "",
-    ]
-
-    for heading, filename, _ in GREP_SPECS:
-        hits = parse_hits_file(filename)
-        md_lines.append(format_section(heading, hits))
-
-    md_lines.append("## Planner spec accuracy")
-    md_lines.extend(check_planner_spec())
-    md_lines.append("")
-
-    output = "\n".join(md_lines)
-
-    out_path = os.path.join(AUDIT_DIR, "AUDIT_COMPLETE.md")
-    with open(out_path, "w") as f:
-        f.write(output)
-
-    print(f"\n[md] Written: {out_path}")
-    print(f"     Commit:  {commit_hash}")
-    print(f"     Date:    {today}")
-    print()
-    for heading, filename, _ in GREP_SPECS:
-        hits = parse_hits_file(filename)
-        print(f"     {heading}: {len(hits)} files")
-
-    return out_path
+    return generate_audit_md.generate(audit_dir=AUDIT_DIR, cosmos_root=COSMOS_ROOT)
 
 
 # ---------------------------------------------------------------------------
