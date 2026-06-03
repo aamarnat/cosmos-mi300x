@@ -12,7 +12,12 @@ ENV TRANSFORMERS_NO_ADVISORY_WARNINGS=1
 ENV TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg libgl1 libglib2.0-0 git wget curl \
+    ffmpeg=7:4.4.2-0ubuntu0.22.04.1 \
+    libgl1=1.4.0-1 \
+    libglib2.0-0=2.72.4-0ubuntu2 \
+    git=1:2.34.1-1ubuntu1.12 \
+    wget=1.21.2-2ubuntu1 \
+    curl=7.81.0-1ubuntu1.16 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace
