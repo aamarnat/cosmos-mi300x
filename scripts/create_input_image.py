@@ -8,6 +8,7 @@ a simple, deterministic scene that downstream models can animate.
 import argparse
 import math
 import os
+import time
 
 from PIL import Image, ImageDraw, ImageFilter
 
@@ -41,20 +42,24 @@ def create_ball_on_table(
     mid_y = height // 2
 
     # -- sky / background gradient (top half) --------------------------------
+    t0 = time.time()
     for y in range(mid_y):
         ratio = y / mid_y
         r = int(135 + (200 - 135) * ratio)
         g = int(206 + (220 - 206) * ratio)
         b = int(235 + (240 - 235) * ratio)
         draw.line([(0, y), (width, y)], fill=(r, g, b))
+    print(f"Sky gradient: {time.time() - t0:.3f}s")
 
     # -- table surface (bottom half) -----------------------------------------
+    t0 = time.time()
     for y in range(mid_y, height):
         ratio = (y - mid_y) / (height - mid_y)
         r = int(139 + (101 - 139) * ratio)
         g = int(90 + (67 - 90) * ratio)
         b = int(43 + (33 - 43) * ratio)
         draw.line([(0, y), (width, y)], fill=(r, g, b))
+    print(f"Table surface: {time.time() - t0:.3f}s")
 
     # -- table edge highlight ------------------------------------------------
     draw.rectangle(
@@ -63,6 +68,7 @@ def create_ball_on_table(
     )
 
     # -- ball shadow ---------------------------------------------------------
+    t0 = time.time()
     shadow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     shadow_draw = ImageDraw.Draw(shadow)
     shadow_cx = width // 2 + 10
@@ -112,8 +118,16 @@ def create_ball_on_table(
         ],
         fill=(255, 255, 255),
     )
+    print(f"Ball drawing: {time.time() - t0:.3f}s")
 
+    # -- output validation ---------------------------------------------------
+    assert img.size == (width, height), f"Unexpected image size: {img.size}"
+    assert img.mode == "RGB", f"Unexpected image mode: {img.mode}"
+
+    # -- save ----------------------------------------------------------------
+    t0 = time.time()
     img.save(output_path)
+    print(f"Image saving: {time.time() - t0:.3f}s")
     abs_path = os.path.abspath(output_path)
     size_kb = os.path.getsize(output_path) / 1024
     print(f"Saved {abs_path}  ({size_kb:.1f} KB)")
