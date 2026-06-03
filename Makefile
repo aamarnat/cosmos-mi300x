@@ -1,4 +1,6 @@
-IMAGE ?= cosmos-rocm:latest
+# IMAGE: Docker image name:tag to build and run (override with `make build IMAGE=...`)
+IMAGE ?= cosmos-rocm:6.1.2
+# HF_CACHE: Host path to HuggingFace cache directory, mounted into the container
 HF_CACHE ?= $(HOME)/.cache/huggingface
 
 .PHONY: build run test shell clean
