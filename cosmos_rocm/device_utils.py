@@ -311,7 +311,14 @@ def get_gpu_memory_stats() -> dict:
     -------
     dict
         Dictionary with the four keys listed above.  All values are
-        ``0.0`` when CUDA/HIP is unavailable or an error occurs.
+        ``0.0`` when CUDA/HIP is unavailable.
+
+    Raises
+    ------
+    RuntimeError
+        If CUDA/HIP is available but a runtime error occurs while
+        querying memory statistics (e.g. device-side error).  CUDA
+        errors are never silently swallowed.
 
     Notes
     -----
@@ -331,13 +338,21 @@ def get_gpu_memory_stats() -> dict:
 
     _GiB = 1024 ** 3
 
-    try:
-        allocated_gb    = round(torch.cuda.memory_allocated()     / _GiB, 2)
-        reserved_gb     = round(torch.cuda.memory_reserved()      / _GiB, 2)
-        peak_allocated_gb = round(torch.cuda.max_memory_allocated() / _GiB, 2)
-        peak_reserved_gb  = round(torch.cuda.max_memory_reserved()  / _GiB, 2)
-    except Exception:
-        allocated_gb = reserved_gb = peak_allocated_gb = peak_reserved_gb = 0.0
+    _zeros = {
+        "allocated_gb":       0.0,
+        "reserved_gb":        0.0,
+        "peak_allocated_gb":  0.0,
+        "peak_reserved_gb":   0.0,
+    }
+
+    if not torch.cuda.is_available():
+        return _zeros
+
+    # Let CUDA/HIP runtime errors propagate — never silently swallow them.
+    allocated_gb      = round(torch.cuda.memory_allocated()     / _GiB, 2)
+    reserved_gb       = round(torch.cuda.memory_reserved()      / _GiB, 2)
+    peak_allocated_gb = round(torch.cuda.max_memory_allocated() / _GiB, 2)
+    peak_reserved_gb  = round(torch.cuda.max_memory_reserved()  / _GiB, 2)
 
     return {
         "allocated_gb":       allocated_gb,
@@ -364,7 +379,7 @@ class GPUTimer:
     ----------
     elapsed_ms : float
         GPU-side elapsed time in milliseconds (set after ``__exit__``).
-        Computed via ``end_event.elapsed_time(start_event)``.
+        Computed via ``start_event.elapsed_time(end_event)``.
     elapsed_s : float
         GPU-side elapsed time in seconds (``elapsed_ms / 1000``).
     wall_elapsed_s : float
@@ -390,7 +405,7 @@ class GPUTimer:
     -----
     * The timer **synchronizes** the device in ``__exit__`` via
       :meth:`torch.cuda.synchronize` before calling
-      ``end_event.elapsed_time(start_event)``.  This ensures all kernels
+      ``start_event.elapsed_time(end_event)``.  This ensures all kernels
       launched inside the ``with`` block are complete before timing.
     * Nesting ``GPUTimer`` instances is supported; each instance owns its
       own start/end event pair.
