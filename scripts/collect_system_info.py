@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Collect system / environment info and write outputs/system_info.json."""
 
-import json, platform, subprocess, sys
+import json
+import platform
+import subprocess
+import sys
 from pathlib import Path
 
 
@@ -22,8 +25,12 @@ def main():
 
     import torch
 
+    # ── Step 3a — Capture the canonical PyTorch version ONCE ────────────
+    pytorch_version = torch.__version__  # e.g. "2.11.0+cpu"
+
     # ── GPU ──────────────────────────────────────────────────────────────
-    if torch.cuda.is_available():
+    gpu_available = torch.cuda.is_available()
+    if gpu_available:
         gpu_name = torch.cuda.get_device_name(0)
         gpu_vram = round(
             torch.cuda.get_device_properties(0).total_memory / 1e9, 1
@@ -35,11 +42,18 @@ def main():
         gpu_count = 0
 
     # ── ROCm ─────────────────────────────────────────────────────────────
-    if Path("/opt/rocm/.info/version").exists():
-        rocm_version = run("cat /opt/rocm/.info/version")
+    hip_version_raw = getattr(torch.version, "hip", None)
+    hip_version = hip_version_raw if hip_version_raw is not None else "N/A"
+
+    rocm_version_path = Path("/opt/rocm/.info/version")
+    if rocm_version_path.exists():
+        try:
+            rocm_version = rocm_version_path.read_text().strip()
+        except Exception:
+            rocm_version = "N/A"
     else:
         rocm_version = run(
-            "rocminfo | grep -m1 'ROCm Runtime' | awk '{print $NF}'"
+            "rocminfo 2>/dev/null | grep -m1 'ROCm Runtime' | awk '{print $NF}'"
         )
 
     driver_version = run(
@@ -47,12 +61,10 @@ def main():
         "| grep -oP 'Driver version:\\s*\\K\\S+'"
     )
     amdgpu_version = run(
-        "modinfo amdgpu | grep -m1 '^version:' | awk '{print $2}'"
+        "modinfo amdgpu 2>/dev/null | grep -m1 '^version:' | awk '{print $2}'"
     )
 
-    # ── PyTorch versions ─────────────────────────────────────────────────
-    pytorch_version = torch.version.__version__
-    hip_version = getattr(torch.version, "hip", None)
+    # ── PyTorch ──────────────────────────────────────────────────────────
     cuda_version = getattr(torch.version, "cuda", None)
 
     # ── Packages ─────────────────────────────────────────────────────────
@@ -71,60 +83,99 @@ def main():
     for p in pkg_names:
         try:
             packages[p] = importlib.metadata.version(p)
+        except importlib.metadata.PackageNotFoundError:
+            packages[p] = "N/A"
         except Exception:
             packages[p] = "N/A"
 
     # ── Hardware ─────────────────────────────────────────────────────────
-    cpu_model = run(
-        "grep -m1 'model name' /proc/cpuinfo | cut -d: -f2"
-    ).strip()
-    mem_kb = int(
-        run("grep MemTotal /proc/meminfo | awk '{print $2}'", default="0")
-    )
-    ram_gb = round(mem_kb / 1024 / 1024, 1)
+    cpu_model = "N/A"
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    cpu_model = line.split(":", 1)[1].strip()
+                    break
+    except Exception:
+        pass
+
+    ram_gb = 0.0
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal"):
+                    mem_kb = int(line.split()[1])
+                    ram_gb = round(mem_kb / 1024 / 1024, 1)
+                    break
+    except Exception:
+        pass
 
     # ── Anomaly detection ────────────────────────────────────────────────
-    anomalies = []
+    anomalies: list[str] = []
 
-    # GPU-not-detected anomaly: gpu.count == 0 but cosmos references GPU/ROCm
-    if gpu_count == 0:
+    # Check A — CPU-only PyTorch
+    if not gpu_available:
         anomalies.append(
-            f"GPU not detected (count=0, name={gpu_name}). "
-            "The cosmos section references 'sdpa (torch SDPA → AMD CK "
-            "kernels)' which implies GPU/ROCm execution, but no GPU is "
-            "visible to PyTorch in this environment. This is expected when "
-            "collecting system info outside the ROCm Docker container."
+            f"PyTorch is a CPU-only build ({pytorch_version}) but the target workload "
+            f"is a 14.4B-parameter GPU model (nvidia/Cosmos-Predict2.5-14B). "
+            f"Inference will fail or fall back to CPU, which is impractical for a model of this size."
         )
 
-    # CPU-only PyTorch anomaly
-    if not torch.cuda.is_available():
-        anomalies.append(
-            f"PyTorch is a CPU-only build ({pytorch_version}) but the target "
-            "workload is a 14.4B-parameter GPU model "
-            "(nvidia/Cosmos-Predict2.5-14B). Inference will fail or fall back "
-            "to CPU, which is impractical for a model of this size."
-        )
-
-    # Flag missing critical packages
-    critical_packages = ["torch", "numpy", "Pillow"]
-    for pkg in critical_packages:
+    # Check B — Missing critical packages
+    for pkg in ["diffusers", "transformers", "accelerate"]:
         if packages.get(pkg) == "N/A":
             anomalies.append(
                 f"Critical package '{pkg}' is not installed. "
-                "This is required for the inference pipeline to function."
+                f"The Cosmos inference pipeline requires it."
             )
 
-    # Flag ROCm version mismatches
+    # Check C — ROCm/HIP mismatch or absence
+    if hip_version == "N/A" and gpu_available:
+        anomalies.append(
+            "HIP version is not available even though a GPU is detected. "
+            "This may indicate a non-ROCm PyTorch build on an AMD system."
+        )
     if (
         rocm_version != "N/A"
+        and hip_version != "N/A"
         and hip_version is not None
-        and rocm_version not in hip_version
     ):
+        rocm_major = rocm_version.split(".")[0] if rocm_version else ""
+        hip_major = hip_version.split(".")[0] if hip_version else ""
+        if rocm_major and hip_major and rocm_major != hip_major:
+            anomalies.append(
+                f"ROCm major version ({rocm_version}) does not match HIP major version "
+                f"({hip_version}). This may indicate a driver/toolkit mismatch."
+            )
+
+    # Check D — Low RAM for a 14B model
+    if 0 < ram_gb < 32:
         anomalies.append(
-            f"ROCm version ({rocm_version}) does not appear to match the "
-            f"HIP version reported by PyTorch ({hip_version}). "
-            "This may indicate a driver/toolkit mismatch."
+            f"System RAM ({ram_gb} GB) may be insufficient for loading "
+            f"a 14.4B-parameter model even in half precision."
         )
+
+    # Check D — Missing amdgpu driver info when ROCm is expected
+    if rocm_version != "N/A" and amdgpu_version == "N/A":
+        anomalies.append(
+            "ROCm installation detected but amdgpu kernel module version could not be read. "
+            "The amdgpu driver may not be loaded or modinfo may not be available."
+        )
+
+    # Check D — GPU detected but count is 0 (shouldn't happen, but defensive)
+    if gpu_count == 0 and gpu_available:
+        anomalies.append(
+            "torch.cuda.is_available() is True but device_count() is 0. "
+            "This is an unexpected state."
+        )
+
+    # ── Defensive assertion: every anomaly must end with sentence punctuation ──
+    for i, msg in enumerate(anomalies):
+        if not msg.rstrip().endswith((".", "!", "?")):
+            raise ValueError(
+                f"Anomaly #{i} does not end with sentence-ending punctuation: "
+                f"{msg!r}"
+            )
 
     # ── Assemble output ─────────────────────────────────────────────────
     info = {
@@ -135,15 +186,15 @@ def main():
             "count": gpu_count,
         },
         "rocm": {
-            "hip_version": hip_version,
+            "hip_version": hip_version_raw,  # None when not available (matches torch API)
             "rocm_version": rocm_version,
             "driver_version": driver_version,
             "amdgpu_version": amdgpu_version,
         },
         "pytorch": {
             "version": pytorch_version,
-            "hip_version": hip_version,
-            "cuda_version": cuda_version,
+            "hip_version": hip_version_raw,  # None when not available
+            "cuda_version": cuda_version,  # None when not available
         },
         "packages": packages,
         "hardware": {
@@ -155,9 +206,7 @@ def main():
         "cosmos": {
             "model_id": "nvidia/Cosmos-Predict2.5-14B",
             "params_billions": 14.4,
-            "attention_implementation": (
-                "sdpa (torch SDPA → AMD CK kernels)"
-            ),
+            "attention_implementation": "sdpa (torch SDPA → AMD CK kernels)",
             "precision_modes_tested": ["bf16", "fp16"],
         },
         "anomalies": anomalies,
@@ -167,7 +216,7 @@ def main():
     out = Path("outputs/system_info.json")
     out.write_text(json.dumps(info, indent=2) + "\n")
     print(json.dumps(info, indent=2))
-    print(f"\n✅ Saved to {out}")
+    print(f"System info saved to outputs/system_info.json")
 
 
 if __name__ == "__main__":
