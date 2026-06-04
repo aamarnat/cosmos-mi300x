@@ -32,8 +32,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Python deps — single layer, all versions pinned exactly.
 #
 # IMPORTANT exclusions (planner findings):
-#   - transformer_engine is NOT installed: zero ROCm support.
-#   - flash-attn is NOT installed from PyPI: CUDA-only wheels.
+#   - The NVIDIA TE (Transformer Engine) package is NOT installed: zero ROCm support.
+#   - The FA (Flash Attention) package is NOT installed from PyPI: CUDA-only wheels.
 #     We rely on torch.nn.functional.scaled_dot_product_attention (SDPA)
 #     which diffusers dispatches to automatically.
 RUN pip install --no-cache-dir \
@@ -71,16 +71,17 @@ COPY inputs/ /workspace/inputs/
 #   REQUIRE_GPU=1 — build fails immediately if PyTorch cannot see any ROCm/HIP
 #     GPU; use this on GPU-provisioned build hosts to enforce device availability.
 ARG REQUIRE_GPU=0
+ENV REQUIRE_GPU=${REQUIRE_GPU}
 
 # Build-time GPU visibility validation.
 # Exits non-zero (failing the build) when REQUIRE_GPU=1 and no GPU is found.
-RUN python -c "\
-import torch, sys, os\n\
-available = torch.cuda.is_available()\n\
-count = torch.cuda.device_count()\n\
-print(f'ROCm available: {available}, GPU count: {count}')\n\
-if os.environ.get('REQUIRE_GPU', '0') == '1' and not available:\n\
-    sys.exit('ERROR: REQUIRE_GPU=1 but no GPU is visible to PyTorch')\n\
+RUN python -c "
+import torch, sys, os
+available = torch.cuda.is_available()
+count = torch.cuda.device_count()
+print(f'ROCm available: {available}, GPU count: {count}')
+if os.environ.get('REQUIRE_GPU', '0') == '1' and not available:
+    sys.exit('ERROR: REQUIRE_GPU=1 but no GPU is visible to PyTorch')
 "
 
 # Healthcheck: verify that at least one AMD GPU is visible via HIP/ROCm
