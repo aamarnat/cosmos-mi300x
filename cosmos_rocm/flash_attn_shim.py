@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import math
 import sys
+import types
 from typing import Optional, Tuple
 
 import torch
@@ -41,6 +42,7 @@ __all__ = [
     "flash_attn_varlen_func",
     "flash_attn_with_kvcache",
     "FlashAttention",
+    "bert_padding",
 ]
 
 # ---------------------------------------------------------------------------
@@ -369,7 +371,147 @@ class FlashAttention(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# 5. sys.modules registration
+# 5. bert_padding sub-module
+#    Provides ``unpad_input`` and ``pad_input`` used by BERT-style models that
+#    call ``from flash_attn.bert_padding import unpad_input, pad_input``.
+# ---------------------------------------------------------------------------
+
+def unpad_input(
+    hidden_states: torch.Tensor,
+    attention_mask: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Remove padding from a batch of sequences.
+
+    Parameters
+    ----------
+    hidden_states:
+        Padded hidden states with shape ``(batch, seqlen, ...)``.
+    attention_mask:
+        Boolean / integer mask of shape ``(batch, seqlen)`` where a value of
+        ``1`` (truthy) marks a *real* (non-padding) token.  A 1-D mask of
+        shape ``(batch,)`` is also accepted and is treated as each sample
+        having that many valid leading tokens.
+
+    Returns
+    -------
+    hidden_states_unpadded:
+        Packed tensor of shape ``(total_tokens, ...)``.
+    indices:
+        1-D int64 tensor of shape ``(total_tokens,)`` — the flat indices into
+        the original ``(batch * seqlen)`` token grid for each kept token.
+    cu_seqlens:
+        Cumulative sequence lengths of shape ``(batch + 1,)`` in int32.
+    max_seqlen_in_batch:
+        Maximum per-sample sequence length across the batch (int).
+    """
+    # ------------------------------------------------------------------ #
+    # Normalise mask → 2-D (batch, seqlen)                               #
+    # ------------------------------------------------------------------ #
+    if attention_mask.dim() == 1:
+        # Treat 1-D mask as lengths: sample i has attention_mask[i] real tokens.
+        batch = attention_mask.shape[0]
+        seqlen = hidden_states.shape[1]
+        lengths = attention_mask.long()
+        # Build a 2-D mask from lengths
+        row_idx = torch.arange(seqlen, device=attention_mask.device).unsqueeze(0)  # (1, S)
+        attention_mask_2d = row_idx < lengths.unsqueeze(1)  # (B, S)
+    else:
+        attention_mask_2d = attention_mask  # (B, S)
+        batch = attention_mask_2d.shape[0]
+        seqlen = attention_mask_2d.shape[1]
+
+    # ------------------------------------------------------------------ #
+    # Per-sample sequence lengths and cumulative sum                      #
+    # ------------------------------------------------------------------ #
+    # seqlens: (batch,) — number of real tokens in each sample
+    seqlens = attention_mask_2d.sum(dim=-1, dtype=torch.int32)  # (B,)
+
+    max_seqlen_in_batch: int = int(seqlens.max().item())
+
+    # cu_seqlens: (batch + 1,) starting with 0
+    cu_seqlens = torch.zeros(batch + 1, dtype=torch.int32, device=hidden_states.device)
+    cu_seqlens[1:] = torch.cumsum(seqlens, dim=0)
+
+    # ------------------------------------------------------------------ #
+    # Flat indices of the real tokens in the (batch * seqlen) grid        #
+    # ------------------------------------------------------------------ #
+    # attention_mask_2d is (B, S); flatten to (B*S,) and find truthy positions.
+    indices = torch.nonzero(attention_mask_2d.flatten(), as_tuple=False).squeeze(1)  # (total_tokens,)
+
+    # ------------------------------------------------------------------ #
+    # Gather hidden states at those indices                               #
+    # ------------------------------------------------------------------ #
+    # hidden_states: (B, S, *extra_dims)
+    extra_shape = hidden_states.shape[2:]                      # e.g. (H, D) or (D,)
+    hidden_flat = hidden_states.view(batch * seqlen, *extra_shape)  # (B*S, *extra)
+    hidden_states_unpadded = hidden_flat.index_select(0, indices)   # (total_tokens, *extra)
+
+    return hidden_states_unpadded, indices, cu_seqlens, max_seqlen_in_batch
+
+
+def pad_input(
+    hidden_states: torch.Tensor,
+    indices: torch.Tensor,
+    batch: int,
+    seqlen: int,
+) -> torch.Tensor:
+    """Reverse of :func:`unpad_input`: scatter tokens back into padded layout.
+
+    Parameters
+    ----------
+    hidden_states:
+        Packed tensor of shape ``(total_tokens, *extra_dims)`` — the unpadded
+        output produced by a downstream layer.
+    indices:
+        1-D int64 tensor of shape ``(total_tokens,)`` — the flat indices
+        returned by :func:`unpad_input`.
+    batch:
+        Batch size ``B``.
+    seqlen:
+        Padded sequence length ``S``.
+
+    Returns
+    -------
+    torch.Tensor
+        Zero-padded tensor of shape ``(batch, seqlen, *extra_dims)``.
+    """
+    extra_shape = hidden_states.shape[1:]   # e.g. (D,) or (H, D)
+    total_positions = batch * seqlen
+
+    # Allocate output in flat layout, then scatter
+    output_flat = torch.zeros(
+        total_positions, *extra_shape,
+        dtype=hidden_states.dtype,
+        device=hidden_states.device,
+    )  # (B*S, *extra)
+
+    # Expand indices to broadcast over extra dimensions for index_put_
+    # index_select's inverse: put each token at its original flat position.
+    output_flat.index_put_(
+        (indices,),
+        hidden_states,
+        accumulate=False,
+    )
+
+    return output_flat.view(batch, seqlen, *extra_shape)
+
+
+# Build a proper ModuleType so attribute access (`bert_padding.unpad_input`)
+# and ``from flash_attn.bert_padding import unpad_input`` both work.
+_bert_padding_module = types.ModuleType(
+    "flash_attn.bert_padding",
+    "Shim for flash_attn.bert_padding providing unpad_input and pad_input.",
+)
+_bert_padding_module.unpad_input = unpad_input  # type: ignore[attr-defined]
+_bert_padding_module.pad_input   = pad_input    # type: ignore[attr-defined]
+
+# Expose as an attribute of *this* module so ``flash_attn.bert_padding`` works
+# when this module is registered as ``flash_attn``.
+bert_padding = _bert_padding_module
+
+
+# ---------------------------------------------------------------------------
+# 6. sys.modules registration
 #    Must be last so that the module object is fully populated first.
 # ---------------------------------------------------------------------------
 
@@ -384,3 +526,8 @@ for _key in [
     "flash_attn.modules.mha",
 ]:
     sys.modules[_key] = _this
+
+# Register the bert_padding sub-module under its canonical dotted name so
+# that ``from flash_attn.bert_padding import unpad_input`` resolves correctly
+# regardless of import order.
+sys.modules["flash_attn.bert_padding"] = _bert_padding_module
