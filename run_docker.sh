@@ -4,19 +4,12 @@ set -euo pipefail
 ###############################################################################
 # run_docker.sh – Launch the cosmos-mi300x container with full ROCm/MI300X
 #                 device passthrough and sensible defaults.
-#
-# Image tagging strategy:
-#   The image is tagged with a SHA-256 digest of the Dockerfile so that every
-#   change to the build definition produces a new, unique, reproducible tag.
-#   A human-readable "cosmos-mi300x:latest" alias is also applied for
-#   convenience, but all internal references use the content-hash tag.
 ###############################################################################
 
 # ── Defaults ────────────────────────────────────────────────────────────────
 MODEL_DIR="/models"
 GPU_ID="0"
 CMD="bash"
-IMAGE_REPO="cosmos-mi300x"
 
 # ── Usage / help ────────────────────────────────────────────────────────────
 usage() {
@@ -26,9 +19,9 @@ Usage: $(basename "$0") [OPTIONS]
 Launch the cosmos-mi300x Docker container with AMD MI300X GPU passthrough.
 
 Options:
-  --model-dir PATH   Host path to model weights (default: /models)
-  --gpu-id    INT    HIP device index to expose   (default: 0)
-  --cmd       "CMD"  Command to run in container   (default: bash)
+  --model-dir PATH   Host path to model weights          (default: /models)
+  --gpu-id    INT    HIP device index to expose           (default: 0)
+  --cmd       "CMD"  Command to run inside the container  (default: bash)
   -h, --help         Show this help message and exit
 
 Defaults:
@@ -43,13 +36,13 @@ Examples:
   # Run inference on GPU 2, models stored in /data/weights
   $(basename "$0") --model-dir /data/weights --gpu-id 2 --cmd "python inference.py"
 
-  # Quick test
+  # Quick test — verify PyTorch can see the GPU
   $(basename "$0") --cmd "python -c 'import torch; print(torch.cuda.is_available())'"
 EOF
     exit 0
 }
 
-# ── Argument parsing ────────────────────────────────────────────────────────
+# ── Argument parsing (while + case, shift consumed args) ────────────────────
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --model-dir)
@@ -93,53 +86,15 @@ if [[ ! -e /dev/kfd ]]; then
     exit 1
 fi
 
-# ── Compute content-hash image tag from Dockerfile ─────────────────────────
-# Produces a reproducible, pinned tag (e.g. cosmos-mi300x:sha-ab3f17c8) that
-# changes only when the Dockerfile itself changes.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DOCKERFILE_PATH="${SCRIPT_DIR}/Dockerfile"
-
-if [[ ! -f "${DOCKERFILE_PATH}" ]]; then
-    echo "ERROR: Dockerfile not found at ${DOCKERFILE_PATH}" >&2
-    exit 1
+# ── Auto-build: build the image if cosmos-mi300x:latest doesn't exist ──────
+if ! docker image inspect cosmos-mi300x:latest >/dev/null 2>&1; then
+    echo "Image cosmos-mi300x:latest not found — building from Dockerfile …"
+    docker build -t cosmos-mi300x:latest .
 fi
-
-DOCKERFILE_HASH="$(sha256sum "${DOCKERFILE_PATH}" | cut -c1-12)"
-IMAGE_TAG="sha-${DOCKERFILE_HASH}"
-IMAGE_REF="${IMAGE_REPO}:${IMAGE_TAG}"
-
-# ── Auto-build image if the pinned tag doesn't exist ───────────────────────
-if ! docker image inspect "${IMAGE_REF}" >/dev/null 2>&1; then
-    echo "Image ${IMAGE_REF} not found – building from Dockerfile …"
-    docker build -t "${IMAGE_REF}" -t "${IMAGE_REPO}:latest" "${SCRIPT_DIR}"
-else
-    echo "Using existing image ${IMAGE_REF}"
-fi
-
-# ── GPU visibility validation ──────────────────────────────────────────────
-# Run a lightweight throwaway container to confirm the GPU is actually
-# accessible inside the container runtime, not just that /dev/kfd exists
-# on the host.
-echo "Validating GPU visibility inside container (GPU ${GPU_ID}) …"
-if ! docker run --rm \
-    --device=/dev/kfd \
-    --device=/dev/dri \
-    --group-add video \
-    --cap-add=SYS_PTRACE \
-    --security-opt seccomp=unconfined \
-    -e HIP_VISIBLE_DEVICES="${GPU_ID}" \
-    -e HSA_OVERRIDE_GFX_VERSION=9.4.2 \
-    "${IMAGE_REF}" \
-    python -c "import torch; assert torch.cuda.is_available(), 'No GPU visible'; print('GPU OK:', torch.cuda.get_device_name(0))" \
-    2>&1; then
-    echo "ERROR: GPU visibility check failed. GPU ${GPU_ID} is not accessible inside the container." >&2
-    exit 1
-fi
-echo "GPU validation passed."
 
 # ── Launch container ────────────────────────────────────────────────────────
 #
-# Environment variable notes:
+# Environment variable notes for the MI300X flags set below:
 #
 #   HSA_OVERRIDE_GFX_VERSION=9.4.2
 #       Tell the ROCm HSA runtime to treat the GPU as gfx942 (MI300X).
@@ -163,6 +118,11 @@ exec docker run --rm -it \
   --cap-add=SYS_PTRACE \
   --security-opt seccomp=unconfined \
   --shm-size 16G \
+  --health-cmd "python -c 'import torch; assert torch.cuda.is_available()'" \
+  --health-interval 30s \
+  --health-timeout 30s \
+  --health-start-period 10s \
+  --health-retries 3 \
   -v "${MODEL_DIR}:/models" \
   -v "$(pwd)/outputs:/workspace/outputs" \
   -e HSA_OVERRIDE_GFX_VERSION=9.4.2 \
@@ -172,5 +132,5 @@ exec docker run --rm -it \
   -e HIP_VISIBLE_DEVICES="${GPU_ID}" \
   -e HF_HOME=/models/hf_cache \
   -e HUGGING_FACE_HUB_TOKEN="${HUGGING_FACE_HUB_TOKEN:-}" \
-  "${IMAGE_REF}" \
+  cosmos-mi300x:latest \
   ${CMD}
