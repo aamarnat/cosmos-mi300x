@@ -136,7 +136,7 @@ python scripts/generate_report.py
 > **Required Docker flags** (all six are mandatory):
 > - `--device=/dev/kfd` — exposes the KFD (Kernel Fusion Driver) for GPU compute
 > - `--device=/dev/dri` — exposes DRM render nodes for GPU memory access
-> - `--group-add video` — grants the container's user access to the `video` group
+> - `--group-add video` — grants the container’s user access to the `video` group
 > - `--cap-add=SYS_PTRACE` — required by ROCm profiling tools
 > - `--security-opt seccomp=unconfined` — allows ROCm system calls blocked by the default seccomp profile
 > - `--shm-size 16G` — increases shared memory; PyTorch DataLoader workers use `/dev/shm`
