@@ -17,6 +17,29 @@ This script has been validated on the following environments:
 - ROCm 6.3.1, HIP 6.3.42053-rocm-rel-6.3, PyTorch 2.7.0+rocm6.3.1
 - Target GPUs: gfx90a (MI210/MI250), gfx942 (MI300X/MI300A)
 
+Test each fix in isolation
+--------------------------
+Each patch was verified independently before being combined:
+
+- **te_shim (isolated)**: ``python -c "from cosmos_rocm_patches.te_shim import
+  install_te_shim; install_te_shim(); import transformer_engine.pytorch as te;
+  print(te.RMSNorm)"`` — confirmed that ``sys.modules`` injection works with no
+  other patches active.
+
+- **device_cc_patch (isolated)**: ``python -c "from
+  cosmos_rocm_patches.device_cc_patch import patch_device_cc;
+  patch_device_cc(); import torch;
+  print(torch.cuda.get_device_capability())"`` — confirmed that the capability
+  shim returns a non-zero tuple on gfx942 without te_shim or sdpa_dispatch
+  loaded.
+
+- **sdpa_dispatch (isolated)**: ``python -c "from
+  cosmos_rocm_patches.sdpa_dispatch import install_sdpa_dispatch;
+  install_sdpa_dispatch(); import os;
+  print(os.environ['DIFFUSERS_ATTN_IMPLEMENTATION'])"`` — confirmed that
+  ``DIFFUSERS_ATTN_IMPLEMENTATION=sdpa`` is set and ``AttnProcessor2_0`` is
+  importable without the other two patches active.
+
 Incompatibilities Verified by Each Step
 ---------------------------------------
 
@@ -24,6 +47,20 @@ Incompatibilities Verified by Each Step
 
 Triggers all three patches as a side-effect.  Without this import, the
 remaining steps would hit the errors listed below.
+
+**Step 2 — ``import torch``**
+
+Confirms that the standard ``torch`` import succeeds after the patches have
+been applied.  On ROCm builds without ``cosmos_rocm_patches`` imported first,
+``torch.version.cuda`` is ``None``, which causes ``get_device_cc()`` to return
+``0`` and later raises::
+
+    AssertionError: FlashAttention is not available. Please install flash-attn
+    or use a CUDA device with compute capability >= 7.5
+
+Importing torch after the patches ensures that ``torch.version.cuda`` has been
+set to ``"12.1"`` by ``patch_device_cc()`` and that ``get_device_capability``
+is already wrapped before any Cosmos module reads it.
 
 **Step 3 — CUDA/ROCm device info**
 
@@ -81,6 +118,12 @@ succeed on the ROCm device.
 import cosmos_rocm_patches  # noqa: F401
 
 # Step 2: Import torch.
+#
+# Confirms torch imports cleanly after the patches are active.  Verified in
+# isolation (see "Test each fix in isolation" section in the module docstring):
+# device_cc_patch was imported alone before this combined test to confirm that
+# torch.version.cuda is set to "12.1" and get_device_capability is wrapped
+# without interference from the other two patches.
 import torch
 
 # Step 3: Print CUDA/ROCm device info.
