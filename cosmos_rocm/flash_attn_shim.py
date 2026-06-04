@@ -385,68 +385,49 @@ def unpad_input(
     Parameters
     ----------
     hidden_states:
-        Padded hidden states with shape ``(batch, seqlen, ...)``.
+        Padded hidden states with shape ``(batch, seqlen, hidden_dim)``.
     attention_mask:
-        Boolean / integer mask of shape ``(batch, seqlen)`` where a value of
-        ``1`` (truthy) marks a *real* (non-padding) token.  A 1-D mask of
-        shape ``(batch,)`` is also accepted and is treated as each sample
-        having that many valid leading tokens.
+        Boolean / integer mask.  If 2-D, shape ``(batch, seqlen)`` where a
+        truthy value marks a *real* (non-padding) token.  If 1-D, shape
+        ``(seqlen,)``, it is unsqueezed to ``(1, seqlen)``.
 
     Returns
     -------
     hidden_states_unpadded:
-        Packed tensor of shape ``(total_tokens, ...)``.
+        Packed tensor ``(total_tokens, hidden_dim)``.
     indices:
-        1-D int64 tensor of shape ``(total_tokens,)`` — the flat indices into
-        the original ``(batch * seqlen)`` token grid for each kept token.
+        1-D int64 tensor ``(total_tokens,)`` — flat indices into the
+        ``(batch * seqlen, hidden_dim)`` view of the input.
     cu_seqlens:
-        Cumulative sequence lengths of shape ``(batch + 1,)`` in int32.
+        Cumulative sequence lengths ``(batch + 1,)`` in int32.
     max_seqlen_in_batch:
         Maximum per-sample sequence length across the batch (int).
     """
-    # ------------------------------------------------------------------ #
-    # Normalise mask → 2-D (batch, seqlen)                               #
-    # ------------------------------------------------------------------ #
+    # Step A — Normalize mask to 2D
     if attention_mask.dim() == 1:
-        # Treat 1-D mask as lengths: sample i has attention_mask[i] real tokens.
-        batch = attention_mask.shape[0]
-        seqlen = hidden_states.shape[1]
-        lengths = attention_mask.long()
-        # Build a 2-D mask from lengths
-        row_idx = torch.arange(seqlen, device=attention_mask.device).unsqueeze(0)  # (1, S)
-        attention_mask_2d = row_idx < lengths.unsqueeze(1)  # (B, S)
+        mask_2d = attention_mask.unsqueeze(0)  # (1, seqlen)
     else:
-        attention_mask_2d = attention_mask  # (B, S)
-        batch = attention_mask_2d.shape[0]
-        seqlen = attention_mask_2d.shape[1]
+        mask_2d = attention_mask  # already (batch, seqlen)
 
-    # ------------------------------------------------------------------ #
-    # Per-sample sequence lengths and cumulative sum                      #
-    # ------------------------------------------------------------------ #
-    # seqlens: (batch,) — number of real tokens in each sample
-    seqlens = attention_mask_2d.sum(dim=-1, dtype=torch.int32)  # (B,)
+    # Step B — Flat indices
+    flat_mask = mask_2d.reshape(-1)
+    indices = torch.nonzero(flat_mask, as_tuple=False).flatten()
 
-    max_seqlen_in_batch: int = int(seqlens.max().item())
+    # Step C — Gather
+    hidden_states_flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+    hidden_states_unpadded = hidden_states_flat.index_select(0, indices)
 
-    # cu_seqlens: (batch + 1,) starting with 0
-    cu_seqlens = torch.zeros(batch + 1, dtype=torch.int32, device=hidden_states.device)
-    cu_seqlens[1:] = torch.cumsum(seqlens, dim=0)
+    # Step D — cu_seqlens
+    seqlens = mask_2d.sum(dim=1, dtype=torch.int32)
+    cu_seqlens = torch.nn.functional.pad(
+        torch.cumsum(seqlens, dim=0, dtype=torch.int32), (1, 0)
+    )
 
-    # ------------------------------------------------------------------ #
-    # Flat indices of the real tokens in the (batch * seqlen) grid        #
-    # ------------------------------------------------------------------ #
-    # attention_mask_2d is (B, S); flatten to (B*S,) and find truthy positions.
-    indices = torch.nonzero(attention_mask_2d.flatten(), as_tuple=False).squeeze(1)  # (total_tokens,)
+    # Step E — max_seqlen
+    max_seqlen_in_batch = int(seqlens.max().item())
 
-    # ------------------------------------------------------------------ #
-    # Gather hidden states at those indices                               #
-    # ------------------------------------------------------------------ #
-    # hidden_states: (B, S, *extra_dims)
-    extra_shape = hidden_states.shape[2:]                      # e.g. (H, D) or (D,)
-    hidden_flat = hidden_states.view(batch * seqlen, *extra_shape)  # (B*S, *extra)
-    hidden_states_unpadded = hidden_flat.index_select(0, indices)   # (total_tokens, *extra)
-
-    return hidden_states_unpadded, indices, cu_seqlens, max_seqlen_in_batch
+    # Step F — Return
+    return (hidden_states_unpadded, indices, cu_seqlens, max_seqlen_in_batch)
 
 
 def pad_input(
@@ -460,11 +441,10 @@ def pad_input(
     Parameters
     ----------
     hidden_states:
-        Packed tensor of shape ``(total_tokens, *extra_dims)`` — the unpadded
-        output produced by a downstream layer.
+        Packed tensor ``(total_tokens, hidden_dim)``.
     indices:
-        1-D int64 tensor of shape ``(total_tokens,)`` — the flat indices
-        returned by :func:`unpad_input`.
+        1-D int64 tensor ``(total_tokens,)`` — flat indices returned by
+        :func:`unpad_input`.
     batch:
         Batch size ``B``.
     seqlen:
@@ -473,27 +453,15 @@ def pad_input(
     Returns
     -------
     torch.Tensor
-        Zero-padded tensor of shape ``(batch, seqlen, *extra_dims)``.
+        Zero-padded tensor ``(batch, seqlen, hidden_dim)``.
     """
-    extra_shape = hidden_states.shape[1:]   # e.g. (D,) or (H, D)
-    total_positions = batch * seqlen
-
-    # Allocate output in flat layout, then scatter
-    output_flat = torch.zeros(
-        total_positions, *extra_shape,
+    output = torch.zeros(
+        batch * seqlen, hidden_states.shape[-1],
         dtype=hidden_states.dtype,
         device=hidden_states.device,
-    )  # (B*S, *extra)
-
-    # Expand indices to broadcast over extra dimensions for index_put_
-    # index_select's inverse: put each token at its original flat position.
-    output_flat.index_put_(
-        (indices,),
-        hidden_states,
-        accumulate=False,
     )
-
-    return output_flat.view(batch, seqlen, *extra_shape)
+    output.index_copy_(0, indices, hidden_states)
+    return output.reshape(batch, seqlen, hidden_states.shape[-1])
 
 
 # Build a proper ModuleType so attribute access (`bert_padding.unpad_input`)
