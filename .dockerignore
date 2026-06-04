@@ -1,5 +1,36 @@
-output/
-__pycache__/
-*.pyc
+# Version control
 .git
-*.egg-info
+.gitignore
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# Local model weights / checkpoints (mount at runtime instead)
+*.ckpt
+*.safetensors
+*.bin
+*.pt
+*.pth
+
+# Editor / OS noise
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# CI / docs
+.github/
+docs/
+*.md
+
+# Output / scratch directories
+output/
+
+# Other Dockerfiles (avoid confusion)
+Dockerfile*
