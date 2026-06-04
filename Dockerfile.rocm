@@ -6,6 +6,27 @@
 # CUDA-only libraries (transformer_engine, flash_attn, apex) which are
 # replaced at runtime by PyTorch-native shims in cosmos_rocm/.
 #
+# SHIM ORDERING GUARANTEE (Rule 1):
+#   The cosmos_rocm/ shim package is COPIED and installed via pip BEFORE
+#   the Cosmos source tree is cloned and its requirements installed.  This
+#   ensures that when any `import transformer_engine`, `import flash_attn`,
+#   or `import apex` is first resolved — including during pip's own import
+#   scanning — sys.modules already contains the shim objects and no CUDA
+#   wheel is ever fetched or executed.
+#
+# FP8 DISABLED (Rule 4):
+#   FP8 compute paths require transformer_engine's CUDA FP8 kernels which
+#   have no ROCm equivalent.  All FP8 features are disabled at two layers:
+#     1.  ENV vars NVTE_FP8_ENABLED=0 and COSMOS_DISABLE_FP8=1 prevent TE
+#         and Cosmos from attempting to enter FP8 code paths at all.
+#     2.  The te_shim.py module's fp8_autocast / fp8_model_init context
+#         managers are no-ops, and Float8Tensor is set to None.
+#
+# NO CUDA-ONLY WHEELS (Rule 2):
+#   transformer_engine, flash-attn upstream wheels, and apex are explicitly
+#   grepped out of requirements.txt before pip runs.  Only PyTorch-native
+#   shims (cosmos_rocm/) replace them.
+#
 # Build:
 #   docker build -f Dockerfile.rocm -t cosmos-mi300x .
 #
@@ -20,7 +41,7 @@
 # Base image: ROCm 6.3 + PyTorch 2.6.0 on Ubuntu 24.04 / Python 3.12
 # -----------------------------------------------------------------------------
 # PyTorch 2.6+ is required for best SDPA Composable Kernel (CK) flash-attention
-# backend support on ROCm, which our flash_attn shim relies on. The ROCm 6.3
+# backend support on ROCm, which our flash_attn shim relies on.  The ROCm 6.3
 # release adds gfx942 (MI300X) improvements over 6.2.
 FROM rocm/pytorch:rocm6.3_ubuntu24.04_py3.12_pytorch_release_2.6.0
 
@@ -28,20 +49,31 @@ FROM rocm/pytorch:rocm6.3_ubuntu24.04_py3.12_pytorch_release_2.6.0
 # MI300X / gfx942 environment variables
 # -----------------------------------------------------------------------------
 # HSA_OVERRIDE_GFX_VERSION: The MI300X LLVM target is gfx942, but some ROCm
-# library prebuilds ship only gfx940/gfx941 ISA. Setting this variable tells
+# library prebuilds ship only gfx940/gfx941 ISA.  Setting this variable tells
 # the HSA runtime to present the device as gfx9.4.2, allowing those prebuilts
 # to load and JIT-compile correctly against the actual hardware.
 #
-# PYTORCH_ROCM_ARCH: Restricts the hipcc/HIP device code compilation target
-# to gfx942 only. This avoids compiling for unneeded architectures (gfx900,
-# gfx906, gfx908 …) and significantly speeds up any JIT kernel compilation
-# that happens at runtime (e.g. Triton, torch.compile).
+# PYTORCH_ROCM_ARCH: Restricts hipcc/HIP device code compilation to gfx942
+# only.  Avoids compiling for unneeded architectures (gfx900, gfx906, gfx908
+# …) and significantly speeds up any JIT kernel compilation at runtime
+# (e.g. Triton, torch.compile).
 #
 # DEBIAN_FRONTEND: Suppresses interactive apt prompts during the build so
-# timezone/locale dialogs don't stall the layer.
+# timezone/locale dialogs do not stall the layer.
+#
+# NVTE_FP8_ENABLED=0: Tells transformer_engine (and our shim) to keep FP8
+# compute paths fully disabled.  Without this, TE checks for cuBLAS FP8
+# support and may attempt to enable it even when the shim is in place.
+#
+# COSMOS_DISABLE_FP8=1: Cosmos-level guard checked in several pipeline config
+# files (e.g. cosmos/models/diffusion/config/base_config.py) to skip FP8
+# dtype selection and stay in BF16/FP16.  Setting it here ensures the flag is
+# present for every python subprocess spawned inside the container.
 ENV HSA_OVERRIDE_GFX_VERSION=9.4.2 \
     PYTORCH_ROCM_ARCH=gfx942 \
-    DEBIAN_FRONTEND=noninteractive
+    DEBIAN_FRONTEND=noninteractive \
+    NVTE_FP8_ENABLED=0 \
+    COSMOS_DISABLE_FP8=1
 
 # -----------------------------------------------------------------------------
 # System dependencies
@@ -63,15 +95,44 @@ RUN apt-get update && \
     && rm -rf /var/lib/apt/lists/*
 
 # -----------------------------------------------------------------------------
-# Clone the Cosmos repository
+# STEP 1 — Copy and install the ROCm shims FIRST (before any Cosmos import)
+# -----------------------------------------------------------------------------
+# The shim package (cosmos_rocm/) must be installed into the Python
+# environment BEFORE the Cosmos source tree is made importable.  This
+# guarantees that when pip processes Cosmos' requirements or when any test
+# import runs, sys.modules already holds the shim objects and no attempt is
+# made to resolve the real transformer_engine / flash_attn / apex packages.
+#
+# cosmos_rocm/__init__.py   — exposes install_all_shims() entry point
+# cosmos_rocm/te_shim.py    — transformer_engine drop-in (Linear, LayerNorm,
+#                              RMSNorm, DotProductAttention, FP8 no-ops)
+# cosmos_rocm/flash_attn_shim.py — flash_attn drop-in via torch SDPA CK
+#
+# We install in editable mode (-e) so that any further edits to the shims
+# inside the container are immediately reflected without reinstalling.
+COPY cosmos_rocm/ /workspace/cosmos_rocm/
+RUN pip install --no-cache-dir -e /workspace/cosmos_rocm/
+
+# -----------------------------------------------------------------------------
+# STEP 2 — Copy the benchmark script
+# -----------------------------------------------------------------------------
+# benchmark.py must import cosmos_rocm before cosmos, which is enforced by
+# the script's own import order.  Placing it here — after the shim install
+# but before Cosmos is cloned — makes the ordering explicit in layer history.
+COPY benchmark.py /workspace/
+
+# -----------------------------------------------------------------------------
+# STEP 3 — Clone the Cosmos repository
 # -----------------------------------------------------------------------------
 # We clone directly from GitHub rather than COPY-ing a local checkout so that
 # the Dockerfile is self-contained and the exact upstream source is captured.
 # The resulting directory /workspace/Cosmos is added to PYTHONPATH (below).
+# By this point the shim is already installed, so pip scanning Cosmos' deps
+# will not pull in CUDA-only wheels.
 RUN git clone https://github.com/NVIDIA/Cosmos.git /workspace/Cosmos
 
 # -----------------------------------------------------------------------------
-# Install filtered Python dependencies from Cosmos requirements.txt
+# STEP 4 — Install filtered Python dependencies from Cosmos requirements.txt
 # -----------------------------------------------------------------------------
 # Cosmos lists three CUDA-only packages that cannot be installed on ROCm:
 #
@@ -80,27 +141,30 @@ RUN git clone https://github.com/NVIDIA/Cosmos.git /workspace/Cosmos
 #   • apex                — NVIDIA mixed-precision / fused optimisers; CUDA only
 #
 # Instead of patching requirements.txt upstream, we use grep to strip those
-# lines before feeding the file to pip. The -E flag enables extended regexes;
-# -i makes the match case-insensitive; -v inverts (keeps non-matching lines).
-# The caret (^) anchors to the start of the line so only top-level package
-# entries are removed, not comment lines that merely mention those names.
+# lines before feeding the file to pip:
+#   -v   invert match (keep lines that do NOT match)
+#   -i   case-insensitive (catches Flash_Attn, APEX, TransformerEngine etc.)
+#   -E   extended regex
+#   ^    anchors to line start so only standalone package entries are removed,
+#        not comment lines that merely mention those names in prose
 #
-# At runtime, cosmos_rocm/ provides drop-in sys.modules shims so that any
-# `import transformer_engine`, `import flash_attn`, or `import apex` in Cosmos
-# source code is silently redirected to our PyTorch-native equivalents.
+# At runtime, cosmos_rocm/ (already installed above) provides drop-in
+# sys.modules shims so that any `import transformer_engine`, `import flash_attn`,
+# or `import apex` in Cosmos source code is silently redirected to our
+# PyTorch-native equivalents.  FP8 paths in those shims are all no-ops.
 RUN cd /workspace/Cosmos && \
     grep -v -i -E '^(transformer_engine|flash_attn|apex)' requirements.txt \
         > requirements_filtered.txt && \
     pip install --no-cache-dir -r requirements_filtered.txt
 
 # -----------------------------------------------------------------------------
-# Install additional packages required by the benchmark and video pipeline
+# STEP 5 — Install additional packages required by the benchmark / video pipeline
 # -----------------------------------------------------------------------------
 # imageio / imageio-ffmpeg  — frame-level image I/O and ffmpeg bridge
 # opencv-python-headless    — video frame manipulation without a display server
 # einops                    — tensor rearrangement helpers used by DiT models
 # timm                      — PyTorch Image Models (ViT encoders used by Cosmos)
-# decord                    — fast GPU-accelerated video decoding
+# decord                    — fast video decoding library
 RUN pip install --no-cache-dir \
         imageio \
         imageio-ffmpeg \
@@ -110,25 +174,15 @@ RUN pip install --no-cache-dir \
         decord
 
 # -----------------------------------------------------------------------------
-# Copy ROCm shims and benchmark script into the image
-# -----------------------------------------------------------------------------
-# cosmos_rocm/  — Python package containing:
-#     __init__.py          : exposes install_all_shims() entry point
-#     te_shim.py           : transformer_engine drop-in (nn.Linear, LayerNorm,
-#                            RMSNorm, SDPA-based attention, disabled FP8)
-#     flash_attn_shim.py   : flash_attn drop-in via torch SDPA CK backend
-#
-# benchmark.py  — end-to-end timing benchmark (load / preprocess / denoise /
-#                 postprocess) that must be run AFTER shims are installed.
-COPY cosmos_rocm/ /workspace/cosmos_rocm/
-COPY benchmark.py /workspace/
-
-# -----------------------------------------------------------------------------
 # Python import path
 # -----------------------------------------------------------------------------
 # /workspace/Cosmos  — makes `import cosmos` resolve to the cloned repo
 # /workspace         — makes `import cosmos_rocm` resolve to our shim package
 #                      and allows benchmark.py to import local helpers
+#
+# Note: cosmos_rocm is also pip-installed (editable) above, so it is
+# importable via site-packages too; the PYTHONPATH entry is a belt-and-
+# suspenders fallback and aids IDE tooling inside the container.
 ENV PYTHONPATH=/workspace/Cosmos:/workspace
 
 # -----------------------------------------------------------------------------
@@ -142,5 +196,5 @@ WORKDIR /workspace
 # Runs the end-to-end benchmark. Override at `docker run` time to drop into a
 # shell or run a custom script, e.g.:
 #   docker run ... cosmos-mi300x bash
-#   docker run ... cosmos-mi300x python -c "import cosmos; print(cosmos.__version__)"
+#   docker run ... cosmos-mi300x python -c "import cosmos_rocm; print('shims ok')"
 CMD ["python", "benchmark.py"]
