@@ -35,6 +35,16 @@ services:
       - HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-0}    # which HIP/ROCm GPU(s) are visible; defaults to device 0
       - HF_HOME=/models/hf_cache             # cache Hugging Face model downloads inside the mounted model volume
       - HUGGING_FACE_HUB_TOKEN=${HUGGING_FACE_HUB_TOKEN}  # pass host token for private HF Hub access
+    # Validates that the container is alive AND that the MI300X GPU is actually
+    # reachable via ROCm.  rocm-smi --showid exits non-zero when /dev/kfd is
+    # missing or the driver is misconfigured, surfacing host problems early
+    # rather than letting them silently degrade workloads.
+    healthcheck:
+      test: ["CMD", "rocm-smi", "--showid"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     working_dir: /workspace
     stdin_open: true
     tty: true
