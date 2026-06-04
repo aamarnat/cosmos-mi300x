@@ -1,4 +1,5 @@
 {
+  "command": "python scripts/collect_system_info.py",
   "gpu": {
     "name": "N/A",
     "total_vram_gb": "N/A",
@@ -43,6 +44,7 @@
     ]
   },
   "anomalies": [
+    "GPU not detected (count=0, name=N/A). The cosmos section references 'sdpa (torch SDPA \u2192 AMD CK kernels)' which implies GPU/ROCm execution, but no GPU is visible to PyTorch in this environment. This is expected when collecting system info outside the ROCm Docker container.",
     "PyTorch is a CPU-only build (2.12.0+cpu) but the target workload is a 14.4B-parameter GPU model (nvidia/Cosmos-Predict2.5-14B). Inference will fail or fall back to CPU, which is impractical for a model of this size."
   ]
 }

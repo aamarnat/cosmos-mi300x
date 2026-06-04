@@ -86,6 +86,17 @@ def main():
     # ── Anomaly detection ────────────────────────────────────────────────
     anomalies = []
 
+    # GPU-not-detected anomaly: gpu.count == 0 but cosmos references GPU/ROCm
+    if gpu_count == 0:
+        anomalies.append(
+            f"GPU not detected (count=0, name={gpu_name}). "
+            "The cosmos section references 'sdpa (torch SDPA → AMD CK "
+            "kernels)' which implies GPU/ROCm execution, but no GPU is "
+            "visible to PyTorch in this environment. This is expected when "
+            "collecting system info outside the ROCm Docker container."
+        )
+
+    # CPU-only PyTorch anomaly
     if not torch.cuda.is_available():
         anomalies.append(
             f"PyTorch is a CPU-only build ({pytorch_version}) but the target "
@@ -117,6 +128,7 @@ def main():
 
     # ── Assemble output ─────────────────────────────────────────────────
     info = {
+        "command": "python scripts/collect_system_info.py",
         "gpu": {
             "name": gpu_name,
             "total_vram_gb": gpu_vram,
