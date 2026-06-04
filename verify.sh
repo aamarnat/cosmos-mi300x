@@ -24,27 +24,6 @@ check() {
     fi
 }
 
-# Run a Python heredoc and capture its exit code into check().
-# Usage: run_py_block <label_for_overall_block> << 'PYEOF' ... PYEOF
-# We rely on the Python block printing its own PASS/FAIL lines and exiting
-# non-zero when any sub-check fails.  We then increment the global counters
-# based solely on that exit code so the summary total is accurate.
-py_check() {
-    local label="$1"
-    local file="$2"
-    local script="$3"
-    if python3 - "$file" << EOF
-$script
-EOF
-    then
-        # Python script exited 0 — all sub-checks inside passed.
-        # Individual lines already printed; just tally one composite PASS.
-        ((PASS++)) || true
-    else
-        ((FAIL++)) || true
-    fi
-}
-
 echo "======================================================"
 echo " Verification: docker-compose.yml & run_docker.sh"
 echo "======================================================"
