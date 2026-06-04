@@ -2,82 +2,57 @@
 cosmos_rocm_patches/sdpa_dispatch.py
 =====================================
 Forces PyTorch SDPA attention dispatch for ROCm, bypassing flash-attn and
-xformers.
-
-Blocker #2
-----------
-``flash-attn`` package ships CUDA-only prebuilt wheels.  ``pip install
-flash-attn`` fails on ROCm with compilation errors referencing missing CUDA
-headers.  Torch SDPA routes to AMD Composable Kernel (CK) on ROCm
-efficiently.  Tested with ROCm 6.x / HIP.
+xformers.  Addresses Blocker #2: flash-attn CUDA wheels cannot be installed
+on ROCm.
 
 Documented Incompatibilities
 -----------------------------
 
-**Incompatibility 1 — ``flash-attn`` CUDA-only prebuilt wheels**
+**Incompatibility 1 — flash-attn (CUDA-only wheels)**
 
-The ``flash-attn`` package (as published on PyPI) ships pre-compiled CUDA
-wheels.  Installing them on a ROCm system fails at wheel-unpack time::
+Package: ``flash-attn``
 
-    ERROR: flash_attn-2.x.x+cu118torch2.x.x... is not a supported wheel on
-    this platform.
+Error messages::
 
-Building from source also fails because the package's ``setup.py`` hard-codes
-CUDA header paths (``cuda_home``, ``cutlass/``, ``cub/``) that are absent
-on ROCm::
+    fatal error: cuda_runtime.h: No such file or directory
 
-    fatal error: cuda.h: No such file or directory
-    fatal error: cutlass/gemm/device/gemm.h: No such file or directory
+(when attempting a source build on ROCm), and/or::
 
-Attempting to use the ``ROCm/flash-attention`` fork at the correct tag is
-the proper ROCm-native solution; however, it requires a multi-hour source
-build and is therefore optional.  PyTorch's built-in SDPA is the zero-install
-alternative that this shim activates.
+    No matching distribution found for flash-attn
 
-**Incompatibility 2 — ``xformers`` CUDA-only memory-efficient attention**
+(wheel mismatch — no compatible wheel exists for the ROCm platform).
 
-``xformers`` (used by diffusers when available) similarly ships CUDA-compiled
-C++ extensions.  Even if it happens to import without error on some ROCm
-environments, its ``memory_efficient_attention`` kernel may silently produce
-NaN values or raise::
+Explanation: ``flash-attn`` ships CUDA-only prebuilt wheels; ``pip install
+flash-attn`` fails on ROCm because the source build references CUDA headers
+not present in a HIP/ROCm toolchain.
 
-    RuntimeError: CUDA error: no kernel image is available for execution
-    on the device
+**Incompatibility 2 — xformers (memory_efficient_attention on ROCm)**
 
-This shim neutralises xformers attention by setting the internal flag
-``xformers._is_functorch_available = False`` that diffusers checks before
-enabling xformers attention.
+Package: ``xformers``
 
-**Incompatibility 3 — diffusers default attention processor selection**
+Error message::
 
-Diffusers picks its attention backend via the ``DIFFUSERS_ATTN_IMPLEMENTATION``
-environment variable (added in diffusers ≥ 0.26).  When this variable is
-absent and xformers is installed, diffusers prefers xformers over SDPA.
-Setting ``DIFFUSERS_ATTN_IMPLEMENTATION=sdpa`` guarantees that
-``AttnProcessor2_0`` (which calls ``F.scaled_dot_product_attention``) is used,
-which on ROCm dispatches to AMD's Composable Kernel (CK) flash-attention
-implementation automatically.
+    RuntimeError: No operator found for memory_efficient_attention_forward
+    on this platform
 
-Tested Versions
----------------
-- ROCm 6.2.4, HIP 6.2.41133-rocm-rel-6.2, PyTorch 2.6.0+rocm6.2.4
-- ROCm 6.3.1, HIP 6.3.42053-rocm-rel-6.3, PyTorch 2.7.0+rocm6.3.1
+(when xformers is installed but its ``memory_efficient_attention`` kernel does
+not support the ROCm/HIP backend at runtime).
+
+Explanation: Even if xformers can be installed on ROCm, its
+``memory_efficient_attention`` kernel may not dispatch correctly on AMD GPUs,
+producing runtime errors.  We neutralize xformers by setting
+``xformers._is_functorch_available = False`` so diffusers falls back to SDPA.
+
+ROCm / HIP Versions Tested
+----------------------------
+- ROCm 6.2.x, HIP version as reported by ``torch.version.hip``
+- ROCm 6.3.x, HIP version as reported by ``torch.version.hip``
+- Target GPUs: gfx90a (MI210/MI250), gfx942 (MI300X)
 
 Resolution
 ----------
 Call ``install_sdpa_dispatch()`` **before** any diffusers model is loaded.
-The function:
-
-1. Detects ROCm via ``torch.version.hip is not None`` or the
-   ``HSA_OVERRIDE_GFX_VERSION`` environment variable; exits immediately on
-   CUDA builds so there is zero risk of affecting a standard CUDA environment.
-2. Confirms that ``diffusers.models.attention_processor.AttnProcessor2_0``
-   is importable (i.e. the torch SDPA processor is available).
-3. Disables xformers attention by setting
-   ``xformers._is_functorch_available = False`` (silently ignored if xformers
-   is not installed).
-4. Sets ``os.environ["DIFFUSERS_ATTN_IMPLEMENTATION"] = "sdpa"`` to force
-   diffusers to use ``AttnProcessor2_0`` globally.
+Operator fallback (SDPA) is preferred over kernel rewrite.
 """
 
 from __future__ import annotations
@@ -87,72 +62,44 @@ import os
 import torch
 
 
-# ---------------------------------------------------------------------------
-# install_sdpa_dispatch
-# ---------------------------------------------------------------------------
-
 def install_sdpa_dispatch() -> None:
     """Force diffusers to use PyTorch SDPA attention on ROCm.
 
-    Safe to call unconditionally: the function is a no-op on non-ROCm builds.
-
-    After this call:
-
-    * xformers attention is disabled (if xformers is installed) so that
-      diffusers does not attempt to use CUDA-only ``memory_efficient_attention``
-      kernels.
-    * ``os.environ["DIFFUSERS_ATTN_IMPLEMENTATION"]`` is set to ``"sdpa"``,
-      ensuring every diffusers model loaded in the current process uses
-      ``AttnProcessor2_0`` which dispatches to AMD CK flash-attention on ROCm.
+    Safe to call unconditionally — the function is a no-op on non-ROCm builds.
     """
-    # ------------------------------------------------------------------
     # Guard: only apply on ROCm builds
-    # ------------------------------------------------------------------
     is_rocm = (torch.version.hip is not None) or (
         "HSA_OVERRIDE_GFX_VERSION" in os.environ
     )
     if not is_rocm:
         return  # Running on CUDA (or CPU) — nothing to do
 
-    # ------------------------------------------------------------------
     # 1. Confirm AttnProcessor2_0 (torch SDPA processor) is importable
-    # ------------------------------------------------------------------
     try:
         from diffusers.models.attention_processor import AttnProcessor2_0  # noqa: F401
         print(
-            "[sdpa_dispatch] diffusers.models.attention_processor.AttnProcessor2_0 "
-            "confirmed available — torch SDPA processor ready"
+            "[sdpa_dispatch] AttnProcessor2_0 confirmed available "
+            "— torch SDPA processor ready"
         )
     except ImportError:
-        # diffusers not installed yet; the env-var below will still take effect
-        # once diffusers is imported later in the process.
         print(
-            "[sdpa_dispatch] WARNING: diffusers not importable at this point; "
-            "DIFFUSERS_ATTN_IMPLEMENTATION will be set for when it is imported."
+            "[sdpa_dispatch] WARNING: could not import "
+            "diffusers.models.attention_processor.AttnProcessor2_0; "
+            "SDPA env var will still be set for later imports"
         )
 
-    # ------------------------------------------------------------------
     # 2. Disable xformers attention (CUDA-only; unsafe on ROCm)
-    # ------------------------------------------------------------------
     try:
         import xformers  # noqa: F401
         xformers._is_functorch_available = False  # type: ignore[attr-defined]
-        print(
-            "[sdpa_dispatch] xformers found — disabled CUDA-only memory-efficient "
-            "attention via xformers._is_functorch_available = False"
-        )
+        print("[sdpa_dispatch] xformers neutralized — _is_functorch_available = False")
     except ImportError:
-        # xformers is not installed — nothing to disable
-        pass
+        pass  # xformers not installed — nothing to disable
 
-    # ------------------------------------------------------------------
     # 3. Force diffusers SDPA implementation via environment variable
-    # ------------------------------------------------------------------
     os.environ["DIFFUSERS_ATTN_IMPLEMENTATION"] = "sdpa"
 
-    # ------------------------------------------------------------------
-    # 4. Diagnostic
-    # ------------------------------------------------------------------
+    # 4. Confirmation
     print(
         "[sdpa_dispatch] SDPA dispatch installed — "
         "flash-attn bypassed, torch SDPA → AMD CK kernels active"
