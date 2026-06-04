@@ -34,12 +34,12 @@ REQUIRED_REPORT_STRINGS = [
     "Timing Results — FP16",
     "Comparison",
     "Conclusion",
-    "cosmos_bf16.mp4",
-    "cosmos_fp16.mp4",
+    "/workspace/output/cosmos_bf16.mp4",
+    "/workspace/output/cosmos_fp16.mp4",
     "Winner",
 ]
 
-results: list[tuple[str, bool, str]] = []  # (label, passed, detail)
+results: list = []  # list of (label, passed, detail)
 
 
 def check(label: str, passed: bool, detail: str = "") -> bool:
@@ -58,11 +58,14 @@ def check(label: str, passed: bool, detail: str = "") -> bool:
 if WORKDIR not in sys.path:
     sys.path.insert(0, WORKDIR)
 
+# ===========================================================================
+# collect_sysinfo.py checks (1-5)
+# ===========================================================================
+print("\n=== collect_sysinfo.py checks ===\n")
+
 # ---------------------------------------------------------------------------
 # CHECK 1 — collect_sysinfo.py exists
 # ---------------------------------------------------------------------------
-print("\n=== collect_sysinfo.py checks ===\n")
-
 collect_path = os.path.join(WORKDIR, "collect_sysinfo.py")
 check("1. File collect_sysinfo.py exists", os.path.isfile(collect_path))
 
@@ -135,11 +138,14 @@ if system_info is not None:
 else:
     check("5. No value in returned dict is None", False, "system_info is None")
 
+# ===========================================================================
+# write_report.py checks (6-12)
+# ===========================================================================
+print("\n=== write_report.py checks ===\n")
+
 # ---------------------------------------------------------------------------
 # CHECK 6 — write_report.py exists
 # ---------------------------------------------------------------------------
-print("\n=== write_report.py checks ===\n")
-
 report_path = os.path.join(WORKDIR, "write_report.py")
 check("6. File write_report.py exists", os.path.isfile(report_path))
 
@@ -186,7 +192,7 @@ dummy_fp16_timings = {
     "total": 180.23,
 }
 
-report_content: str | None = None
+report_content = None
 
 if write_report_mod is not None:
     try:
@@ -226,7 +232,7 @@ check(
 # ---------------------------------------------------------------------------
 # Read the file for the remaining checks
 # ---------------------------------------------------------------------------
-md_text: str | None = None
+md_text = None
 if file_created:
     try:
         with open(OUTPUT_MD, "r", encoding="utf-8") as fh:
@@ -235,7 +241,7 @@ if file_created:
         print(f"  [ERROR] Could not read output file: {exc}")
 
 # ---------------------------------------------------------------------------
-# CHECK 10 — file contains all required strings
+# CHECK 10 — file contains all required strings (including full video paths)
 # ---------------------------------------------------------------------------
 if md_text is not None:
     missing_strings = [s for s in REQUIRED_REPORT_STRINGS if s not in md_text]
@@ -292,16 +298,16 @@ else:
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
-total  = len(results)
-passed = sum(1 for _, ok, _ in results if ok)
-failed = total - passed
+total = len(results)
+passed_count = sum(1 for _, ok, _ in results if ok)
+failed_count = total - passed_count
 
 print(f"\n{'='*50}")
-print(f"  {passed}/{total} checks passed", end="")
-if failed:
-    print(f"  ({failed} FAILED)")
+print(f"  {passed_count}/{total} checks passed", end="")
+if failed_count:
+    print(f"  ({failed_count} FAILED)")
 else:
     print("  — all OK ✓")
-print("="*50)
+print("=" * 50)
 
-sys.exit(0 if failed == 0 else 1)
+sys.exit(0 if failed_count == 0 else 1)
