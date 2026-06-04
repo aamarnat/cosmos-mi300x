@@ -49,7 +49,26 @@ def main():
     mem_kb = int(run("grep MemTotal /proc/meminfo | awk '{print $2}'", default="0"))
     ram_gb = round(mem_kb / 1024 / 1024, 1)
 
+    # ── Anomaly detection ────────────────────────────────────────────────
+    anomalies = []
+    if gpu_count == 0:
+        anomalies.append(
+            "GPU not detected (count=0, name=N/A). The cosmos section "
+            "references 'sdpa (torch SDPA → AMD CK kernels)' which implies "
+            "GPU/ROCm execution, but no GPU is visible to PyTorch in this "
+            "environment. This is expected when collecting system info "
+            "outside the ROCm Docker container."
+        )
+    if "+cpu" in torch.__version__:
+        anomalies.append(
+            f"PyTorch is a CPU-only build ({torch.__version__}) but the "
+            "target workload is a 14.4B-parameter GPU model "
+            "(nvidia/Cosmos-Predict2.5-14B). Inference must run inside the "
+            "ROCm container where torch is built with HIP/ROCm support."
+        )
+
     info = {
+        "command": "python scripts/collect_system_info.py",
         "gpu": {
             "name": gpu_name,
             "total_vram_gb": gpu_vram,
@@ -79,6 +98,7 @@ def main():
             "attention_implementation": "sdpa (torch SDPA → AMD CK kernels)",
             "precision_modes_tested": ["bf16", "fp16"],
         },
+        "anomalies": anomalies,
     }
 
     Path("outputs").mkdir(exist_ok=True)
