@@ -1,0 +1,45 @@
+{
+  "gpu": {
+    "name": "N/A",
+    "total_vram_gb": "N/A",
+    "count": 0
+  },
+  "rocm": {
+    "hip_version": null,
+    "rocm_version": "7.2.0",
+    "driver_version": "6.16.13",
+    "amdgpu_version": "6.16.13"
+  },
+  "pytorch": {
+    "version": "2.12.0+cpu",
+    "hip_version": null,
+    "cuda_version": null
+  },
+  "packages": {
+    "python": "3.12.3 (main, Mar 23 2026, 19:04:32) [GCC 13.3.0]",
+    "torch": "2.12.0+cpu",
+    "diffusers": "0.37.1",
+    "transformers": "N/A",
+    "accelerate": "N/A",
+    "huggingface-hub": "1.17.0",
+    "numpy": "2.4.6",
+    "imageio": "N/A",
+    "Pillow": "12.2.0",
+    "einops": "N/A"
+  },
+  "hardware": {
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8570",
+    "ram_gb": 2015.4,
+    "os": "Linux-6.8.0-110-generic-x86_64-with-glibc2.39",
+    "kernel": "6.8.0-110-generic"
+  },
+  "cosmos": {
+    "model_id": "nvidia/Cosmos-Predict2.5-14B",
+    "params_billions": 14.4,
+    "attention_implementation": "sdpa (torch SDPA \u2192 AMD CK kernels)",
+    "precision_modes_tested": [
+      "bf16",
+      "fp16"
+    ]
+  }
+}

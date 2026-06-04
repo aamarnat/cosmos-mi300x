@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-import importlib.metadata
-import json
-import platform
-import subprocess
-import sys
+"""Collect system / environment info and write outputs/system_info.json."""
+
+import json, platform, subprocess, sys
 from pathlib import Path
 
 
 def run(cmd, default="N/A"):
-    """Execute a shell command and return stripped stdout, or default on any error."""
+    """Run a shell command; return stripped stdout or *default* on any error."""
     try:
         return subprocess.check_output(cmd, shell=True, stderr=subprocess.DEVNULL).decode().strip()
     except Exception:
@@ -17,105 +15,77 @@ def run(cmd, default="N/A"):
 
 def main():
     import torch
+    import importlib.metadata
 
-    # --- GPU ---
+    # ── GPU ──────────────────────────────────────────────────────────────
     if torch.cuda.is_available():
-        gpu = {
-            "name": torch.cuda.get_device_name(0),
-            "total_vram_gb": round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1),
-            "count": torch.cuda.device_count(),
-        }
+        gpu_name = torch.cuda.get_device_name(0)
+        gpu_vram = round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1)
+        gpu_count = torch.cuda.device_count()
     else:
-        gpu = {
-            "name": "N/A",
-            "total_vram_gb": "N/A",
-            "count": 0,
-        }
+        gpu_name = "N/A"
+        gpu_vram = "N/A"
+        gpu_count = 0
 
-    # --- ROCm ---
-    rocm_version_file = Path("/opt/rocm/.info/version")
-    if rocm_version_file.exists():
-        rocm_version = rocm_version_file.read_text().strip()
-    else:
-        rocm_version = run("rocminfo | grep -i 'runtime version' | head -1 | awk '{print $NF}'")
+    # ── ROCm ─────────────────────────────────────────────────────────────
+    rocm_version = run("cat /opt/rocm/.info/version") if Path("/opt/rocm/.info/version").exists() else run("rocminfo | grep -m1 'ROCm Runtime' | awk '{print $NF}'")
+    driver_version = run("rocm-smi --showdriverversion | grep -oP 'Driver version:\\s*\\K\\S+'")
+    amdgpu_version = run("modinfo amdgpu | grep -m1 '^version:' | awk '{print $2}'")
 
-    rocm = {
-        "hip_version": torch.version.hip,
-        "rocm_version": rocm_version,
-        "driver_version": run("rocm-smi --showdriverversion | grep -i 'driver version' | awk '{print $NF}'"),
-        "amdgpu_version": run("modinfo amdgpu | grep '^version:' | awk '{print $2}'"),
-    }
-
-    # --- PyTorch ---
-    pytorch = {
-        "version": torch.version.__version__,
-        "hip_version": torch.version.hip,
-        "cuda_version": torch.version.cuda,
-    }
-
-    # --- Packages ---
-    def pkg_version(name):
+    # ── Packages ─────────────────────────────────────────────────────────
+    pkg_names = [
+        "torch", "diffusers", "transformers", "accelerate",
+        "huggingface-hub", "numpy", "imageio", "Pillow", "einops",
+    ]
+    packages = {"python": sys.version}
+    for p in pkg_names:
         try:
-            return importlib.metadata.version(name)
+            packages[p] = importlib.metadata.version(p)
         except Exception:
-            return "N/A"
+            packages[p] = "N/A"
 
-    packages = {
-        "python": sys.version,
-        "torch": pkg_version("torch"),
-        "diffusers": pkg_version("diffusers"),
-        "transformers": pkg_version("transformers"),
-        "accelerate": pkg_version("accelerate"),
-        "huggingface-hub": pkg_version("huggingface-hub"),
-        "numpy": pkg_version("numpy"),
-        "imageio": pkg_version("imageio"),
-        "Pillow": pkg_version("Pillow"),
-        "einops": pkg_version("einops"),
-    }
+    # ── Hardware ─────────────────────────────────────────────────────────
+    cpu_model = run("grep -m1 'model name' /proc/cpuinfo | cut -d: -f2").strip()
+    mem_kb = int(run("grep MemTotal /proc/meminfo | awk '{print $2}'", default="0"))
+    ram_gb = round(mem_kb / 1024 / 1024, 1)
 
-    # --- Hardware ---
-    cpu_model = run(
-        "grep -m1 'model name' /proc/cpuinfo | cut -d':' -f2"
-    ).strip()
-
-    ram_gb_raw = run("grep MemTotal /proc/meminfo | awk '{print $2}'")
-    try:
-        ram_gb = round(int(ram_gb_raw) / (1024 ** 2), 1)
-    except Exception:
-        ram_gb = "N/A"
-
-    hardware = {
-        "cpu_model": cpu_model,
-        "ram_gb": ram_gb,
-        "os": platform.platform(),
-        "kernel": run("uname -r"),
-    }
-
-    # --- Cosmos model metadata ---
-    cosmos = {
-        "model_id": "nvidia/Cosmos-Predict2.5-14B",
-        "params_billions": 14.4,
-        "attention_implementation": "sdpa (torch SDPA → AMD CK kernels)",
-        "precision_modes_tested": ["bf16", "fp16"],
-    }
-
-    # --- Assemble ---
     info = {
-        "gpu": gpu,
-        "rocm": rocm,
-        "pytorch": pytorch,
+        "gpu": {
+            "name": gpu_name,
+            "total_vram_gb": gpu_vram,
+            "count": gpu_count,
+        },
+        "rocm": {
+            "hip_version": getattr(torch.version, "hip", None),
+            "rocm_version": rocm_version,
+            "driver_version": driver_version,
+            "amdgpu_version": amdgpu_version,
+        },
+        "pytorch": {
+            "version": torch.__version__,
+            "hip_version": getattr(torch.version, "hip", None),
+            "cuda_version": getattr(torch.version, "cuda", None),
+        },
         "packages": packages,
-        "hardware": hardware,
-        "cosmos": cosmos,
+        "hardware": {
+            "cpu_model": cpu_model,
+            "ram_gb": ram_gb,
+            "os": platform.platform(),
+            "kernel": run("uname -r"),
+        },
+        "cosmos": {
+            "model_id": "nvidia/Cosmos-Predict2.5-14B",
+            "params_billions": 14.4,
+            "attention_implementation": "sdpa (torch SDPA → AMD CK kernels)",
+            "precision_modes_tested": ["bf16", "fp16"],
+        },
     }
 
-    # --- Write output ---
     Path("outputs").mkdir(exist_ok=True)
-    out_path = Path("outputs/system_info.json")
-    out_path.write_text(json.dumps(info, indent=2))
-
+    out = Path("outputs/system_info.json")
+    out.write_text(json.dumps(info, indent=2) + "\n")
     print(json.dumps(info, indent=2))
-    print(f"\nSystem info saved to {out_path}")
+    print(f"\n✅ Saved to {out}")
 
 
 if __name__ == "__main__":
