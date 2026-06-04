@@ -1,0 +1,69 @@
+# Cosmos 2.5 MI300X Inference Environment
+# Target GPU: AMD MI300X (gfx942)
+# ROCm: 6.2 | PyTorch: 2.3.0 | Python: 3.10
+
+FROM rocm/pytorch:rocm6.2_ubuntu22.04_py3.10_pytorch_release_2.3.0
+
+# ---------------------------------------------------------------------------
+# Stage 1 — System dependencies
+# ---------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git \
+        ffmpeg \
+        libsm6 \
+        libxext6 \
+        wget \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# ---------------------------------------------------------------------------
+# Stage 2 — Python packages (all versions explicitly pinned)
+#
+# NOT installed (replaced by project patches):
+#   - transformer_engine  → swapped for torch.nn equivalents in patches/
+#   - flash_attn          → swapped for torch.nn.functional.scaled_dot_product_attention
+#   - apex                → swapped for torch.nn.LayerNorm / manual RMSNorm
+# ---------------------------------------------------------------------------
+RUN pip install --no-cache-dir \
+        torchvision==0.18.0 \
+        triton==3.0.0 \
+        einops==0.8.0 \
+        timm==1.0.3 \
+        transformers==4.44.2 \
+        accelerate==0.33.0 \
+        safetensors==0.4.4 \
+        opencv-python-headless==4.10.0.84 \
+        Pillow==10.4.0 \
+        imageio==2.35.1 \
+        imageio-ffmpeg==0.5.1 \
+        huggingface_hub==0.24.6 \
+        tokenizers==0.19.1 \
+        decord==0.6.0 \
+        numpy==1.26.4 \
+        scipy==1.14.1 \
+        tqdm==4.66.5 \
+        omegaconf==2.3.0 \
+        hydra-core==1.3.2 \
+        av==12.3.0
+
+# ---------------------------------------------------------------------------
+# Stage 3 — Environment variables
+# ---------------------------------------------------------------------------
+
+# Required for MI300X memory coherence over PCIe
+ENV HSA_FORCE_FINE_GRAIN_PCIE=1
+
+# Target gfx942 for all JIT / Triton kernel compilation
+ENV PYTORCH_ROCM_ARCH=gfx942
+
+# Expose the first GPU (override at `docker run` time if needed)
+ENV HIP_VISIBLE_DEVICES=0
+
+# Ensure Python output is flushed immediately (useful for log streaming)
+ENV PYTHONUNBUFFERED=1
+
+# ---------------------------------------------------------------------------
+# Stage 4 — Workdir and project sources
+# ---------------------------------------------------------------------------
+WORKDIR /workspace
+COPY . /workspace
