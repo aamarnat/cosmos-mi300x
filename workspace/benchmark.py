@@ -70,14 +70,73 @@ def sync_and_time() -> float:
 
 @dataclasses.dataclass
 class TimingResult:
-    load_elapsed: float = 0.0
-    preprocess_elapsed: float = 0.0
-    denoise_elapsed: float = 0.0
-    postprocess_elapsed: float = 0.0
+    precision: str = ""
+    load_time: float = 0.0
+    preprocess_time: float = 0.0
+    denoise_time: float = 0.0
+    postprocess_time: float = 0.0
     # Per-step denoising times (seconds).
     # Contains one entry per scheduler step when per-step timing is available,
     # or a single entry (total denoise time) when it is not.
     denoise_step_times: List[float] = dataclasses.field(default_factory=list)
+
+    # Backward-compatible aliases for code that still uses the old names.
+    @property
+    def load_elapsed(self) -> float:
+        return self.load_time
+
+    @load_elapsed.setter
+    def load_elapsed(self, v: float) -> None:
+        self.load_time = v
+
+    @property
+    def preprocess_elapsed(self) -> float:
+        return self.preprocess_time
+
+    @preprocess_elapsed.setter
+    def preprocess_elapsed(self, v: float) -> None:
+        self.preprocess_time = v
+
+    @property
+    def denoise_elapsed(self) -> float:
+        return self.denoise_time
+
+    @denoise_elapsed.setter
+    def denoise_elapsed(self, v: float) -> None:
+        self.denoise_time = v
+
+    @property
+    def postprocess_elapsed(self) -> float:
+        return self.postprocess_time
+
+    @postprocess_elapsed.setter
+    def postprocess_elapsed(self, v: float) -> None:
+        self.postprocess_time = v
+
+    @property
+    def total_time(self) -> float:
+        return self.load_time + self.preprocess_time + self.denoise_time + self.postprocess_time
+
+    def summary(self) -> str:
+        lines = [
+            "",
+            "=" * 62,
+            f"Timing summary ({self.precision.upper()})  (wall-clock via time.perf_counter() + cuda sync)",
+            "=" * 62,
+            f"  load        : {self.load_time:>9.2f} s",
+            f"  preprocess  : {self.preprocess_time:>9.4f} s",
+            f"  denoise     : {self.denoise_time:>9.2f} s",
+        ]
+        if len(self.denoise_step_times) > 1:
+            avg_step = sum(self.denoise_step_times) / len(self.denoise_step_times)
+            lines.append(f"    per step  : {avg_step:>9.3f} s  ({len(self.denoise_step_times)} steps)")
+        lines.extend([
+            f"  postprocess : {self.postprocess_time:>9.4f} s",
+            f"  {'─' * 30}",
+            f"  TOTAL       : {self.total_time:>9.2f} s",
+            "=" * 62,
+        ])
+        return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -443,18 +502,67 @@ def postprocess_and_save(
 
 
 # ---------------------------------------------------------------------------
+# Utility helpers
+# ---------------------------------------------------------------------------
+
+def get_torch_dtype(precision: str) -> torch.dtype:
+    """Map a precision string to a torch dtype."""
+    dtype_map = {
+        "bf16": torch.bfloat16,
+        "bfloat16": torch.bfloat16,
+        "fp16": torch.float16,
+        "float16": torch.float16,
+    }
+    if precision not in dtype_map:
+        raise ValueError(f"Unknown precision '{precision}'; expected one of {list(dtype_map.keys())}")
+    return dtype_map[precision]
+
+
+def generate_synthetic_image(image_path: str) -> None:
+    """
+    Create a synthetic conditioning image if one does not already exist.
+
+    The generated image is a 1280×704 RGB gradient — just enough to drive the
+    pipeline without requiring a real photograph.
+    """
+    if os.path.exists(image_path):
+        print(f"[INFO] Input image already exists: {image_path}")
+        return
+
+    os.makedirs(os.path.dirname(image_path) or ".", exist_ok=True)
+
+    # Create a simple gradient image at the Cosmos target resolution
+    width, height = 1280, 704
+    arr = np.zeros((height, width, 3), dtype=np.uint8)
+    # Horizontal red gradient, vertical green gradient, constant blue
+    arr[:, :, 0] = np.linspace(0, 255, width, dtype=np.uint8)[np.newaxis, :]
+    arr[:, :, 1] = np.linspace(0, 255, height, dtype=np.uint8)[:, np.newaxis]
+    arr[:, :, 2] = 128
+
+    img = Image.fromarray(arr)
+    img.save(image_path)
+    print(f"[INFO] Generated synthetic input image: {image_path}")
+
+
+# ---------------------------------------------------------------------------
 # CLI entry-point
 # ---------------------------------------------------------------------------
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Cosmos 14B Video2World benchmark")
-    p.add_argument("--checkpoint-dir", default="checkpoints",
-                   help="Root checkpoint directory")
+    p.add_argument("--model-dir", default="checkpoints",
+                   help="Root model / checkpoint directory")
+    # Keep --checkpoint-dir as a hidden alias for backward compatibility
+    p.add_argument("--checkpoint-dir", dest="model_dir", default=argparse.SUPPRESS,
+                   help=argparse.SUPPRESS)
     p.add_argument("--checkpoint-name",
                    default="Cosmos-1.0-Diffusion-14B-Video2World",
                    help="Checkpoint subdirectory name")
-    p.add_argument("--image-path", required=True,
+    p.add_argument("--input-image", default="input.png",
                    help="Path to conditioning image (.jpg / .png)")
+    # Keep --image-path as a hidden alias for backward compatibility
+    p.add_argument("--image-path", dest="input_image", default=argparse.SUPPRESS,
+                   help=argparse.SUPPRESS)
     p.add_argument("--output-dir", default="output",
                    help="Directory for MP4 and PNG outputs")
     p.add_argument("--steps", type=int, default=35,
@@ -463,8 +571,11 @@ def parse_args() -> argparse.Namespace:
                    help="Number of output video frames (only 121 is officially supported)")
     p.add_argument("--fps", type=int, default=24,
                    help="Output video FPS")
-    p.add_argument("--precision", choices=["bfloat16", "float16"], default="bfloat16",
-                   help="Model tensor precision")
+    p.add_argument("--dt", type=float, default=None,
+                   help="Frame duration in seconds (default: 1/fps)")
+    p.add_argument("--precision", choices=["bf16", "fp16", "bfloat16", "float16", "both"],
+                   default="bf16",
+                   help="Model tensor precision (or 'both' to run bf16 then fp16)")
     p.add_argument("--seed", type=int, default=42,
                    help="Random seed for diffusion sampling")
     p.add_argument("--prompt", default=None,
@@ -477,22 +588,28 @@ def parse_args() -> argparse.Namespace:
                    help="Negative text prompt")
     p.add_argument("--enable-prompt-upsampler", action="store_true", default=False,
                    help="Use VLM (Pixtral-12B) to generate a rich prompt from the input image")
-    return p.parse_args()
+    args = p.parse_args()
+
+    # Derive dt from fps if not explicitly given
+    if args.dt is None:
+        args.dt = 1.0 / args.fps
+
+    return args
 
 
-if __name__ == "__main__":
-    args = parse_args()
+# ---------------------------------------------------------------------------
+# Orchestration
+# ---------------------------------------------------------------------------
 
-    dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16}
-    dtype = dtype_map[args.precision]
-    dt = 1.0 / args.fps   # seconds per frame
+def run_benchmark(precision: str, args: argparse.Namespace) -> TimingResult:
+    """Run one complete benchmark iteration at the given precision."""
+    dtype = get_torch_dtype(precision)
+    timing = TimingResult(precision=precision)
 
-    timing = TimingResult()
-
-    # 1 -- Load ---------------------------------------------------------------
-    print("[load] Loading Cosmos pipeline ...")
+    # 1. Model loading
+    print(f"[load] Loading Cosmos pipeline ({precision.upper()}) ...")
     pipeline = load_pipeline(
-        checkpoint_dir=args.checkpoint_dir,
+        checkpoint_dir=args.model_dir,
         checkpoint_name=args.checkpoint_name,
         num_steps=args.steps,
         num_frames=args.num_frames,
@@ -503,33 +620,34 @@ if __name__ == "__main__":
         enable_prompt_upsampler=args.enable_prompt_upsampler,
         timing_result=timing,
     )
-    print(f"[load]        elapsed = {timing.load_elapsed:.2f}s")
+    timing.load_time = timing.load_time  # already set by load_pipeline via alias
+    print(f"[load]        elapsed = {timing.load_time:.2f}s")
 
-    # 2 -- Preprocess ---------------------------------------------------------
+    # 2. Preprocessing
     print("[preprocess] Loading and tensorising input image ...")
-    input_tensor, pre_elapsed, metadata = preprocess_image(
-        image_path=args.image_path,
+    input_tensor, preprocess_elapsed, meta = preprocess_image(
+        image_path=args.input_image,
         num_frames=args.num_frames,
         dtype=dtype,
-        dt=dt,
+        dt=args.dt,
     )
-    timing.preprocess_elapsed = pre_elapsed
-    print(f"[preprocess]  elapsed = {pre_elapsed:.4f}s  |  metadata = {metadata}")
+    timing.preprocess_time = preprocess_elapsed
+    print(f"[preprocess]  elapsed = {timing.preprocess_time:.4f}s  |  metadata = {meta}")
 
-    # 3 -- Denoise ------------------------------------------------------------
+    # 3. Denoising
     print(f"[denoise]    Running pipeline.generate() ({args.steps} steps) ...")
     output, denoise_elapsed = run_denoising(
         pipeline=pipeline,
         input_tensor=input_tensor,
         steps=args.steps,
         num_frames=args.num_frames,
-        dt=dt,
+        dt=args.dt,
         timing_result=timing,
-        image_or_video_path=args.image_path,
+        image_or_video_path=args.input_image,
         prompt=args.prompt,
         negative_prompt=args.negative_prompt,
     )
-    timing.denoise_elapsed = denoise_elapsed
+    timing.denoise_time = denoise_elapsed
     n_step_times = len(timing.denoise_step_times)
     per_step_note = (
         f"per-step captured ({n_step_times} steps)"
@@ -542,36 +660,82 @@ if __name__ == "__main__":
         print("[denoise]    Guardrail blocked generation -- no output to save.")
         sys.exit(1)
 
-    # 4 -- Postprocess & save -------------------------------------------------
+    # 4. Postprocessing
     print("[postprocess] Saving MP4 and PNG frames ...")
-    post_elapsed = postprocess_and_save(
+    timing.postprocess_time = postprocess_and_save(
         output=output,
         pipeline_or_vae=pipeline,
         output_dir=args.output_dir,
-        precision=args.precision,
-        dt=dt,
+        precision=precision,
+        dt=args.dt,
         timing_result=timing,
     )
-    print(f"[postprocess] elapsed = {post_elapsed:.4f}s")
+    print(f"[postprocess] elapsed = {timing.postprocess_time:.4f}s")
 
-    # -- Summary --------------------------------------------------------------
-    total = (
-        timing.load_elapsed
-        + timing.preprocess_elapsed
-        + timing.denoise_elapsed
-        + timing.postprocess_elapsed
-    )
-    print()
-    print("=" * 62)
-    print("Timing summary  (wall-clock via time.perf_counter() + cuda sync)")
-    print("=" * 62)
-    print(f"  load        : {timing.load_elapsed:>9.2f} s")
-    print(f"  preprocess  : {timing.preprocess_elapsed:>9.4f} s")
-    print(f"  denoise     : {timing.denoise_elapsed:>9.2f} s")
-    if len(timing.denoise_step_times) > 1:
-        avg_step = sum(timing.denoise_step_times) / len(timing.denoise_step_times)
-        print(f"    per step  : {avg_step:>9.3f} s  ({len(timing.denoise_step_times)} steps)")
-    print(f"  postprocess : {timing.postprocess_elapsed:>9.4f} s")
-    print(f"  {'─' * 30}")
-    print(f"  TOTAL       : {total:>9.2f} s")
-    print("=" * 62)
+    # Print summary
+    print(timing.summary())
+    return timing
+
+
+def write_results_markdown(results: list, output_dir: str, args: argparse.Namespace):
+    """Write timing results to cosmos_benchmark_results.md."""
+    md_path = os.path.join(output_dir, 'cosmos_benchmark_results.md')
+    with open(md_path, 'w') as f:
+        f.write('# Cosmos 2.5 Predict 14B Benchmark Results\n\n')
+        f.write(f'- **Device**: AMD MI300X (ROCm)\n')
+        f.write(f'- **Model dir**: {args.model_dir}\n')
+        f.write(f'- **Frames**: {args.num_frames}\n')
+        f.write(f'- **Denoising steps**: {args.steps}\n')
+        f.write(f'- **dt**: {args.dt}\n\n')
+        for r in results:
+            f.write(f'## {r.precision.upper()} Precision\n\n')
+            f.write(f'| Segment | Time (s) |\n')
+            f.write(f'|---------|----------|\n')
+            f.write(f'| Model loading | {r.load_time:.3f} |\n')
+            f.write(f'| Preprocessing | {r.preprocess_time:.3f} |\n')
+            f.write(f'| Denoising | {r.denoise_time:.3f} |\n')
+            f.write(f'| Postprocessing | {r.postprocess_time:.3f} |\n')
+            f.write(f'| **Total** | **{r.total_time:.3f}** |\n\n')
+            if r.denoise_step_times:
+                avg = sum(r.denoise_step_times) / len(r.denoise_step_times)
+                f.write(f'Denoising step stats: avg={avg:.4f}s, '
+                        f'min={min(r.denoise_step_times):.4f}s, '
+                        f'max={max(r.denoise_step_times):.4f}s\n\n')
+    print(f'[INFO] Results written to {md_path}')
+
+
+if __name__ == '__main__':
+    args = parse_args()
+
+    # Ensure input image exists (generate synthetic if needed)
+    generate_synthetic_image(args.input_image)
+
+    # Ensure output directory exists
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    # Determine which precisions to run
+    if args.precision == 'both':
+        precisions = ['bf16', 'fp16']
+    else:
+        precisions = [args.precision]
+
+    results = []
+    for prec in precisions:
+        print(f'\n{"="*60}')
+        print(f'Running benchmark with {prec.upper()} precision')
+        print(f'{"="*60}')
+        result = run_benchmark(prec, args)
+        results.append(result)
+        # Free GPU memory between runs
+        if len(precisions) > 1:
+            torch.cuda.empty_cache()
+
+    # Write markdown results
+    write_results_markdown(results, args.output_dir, args)
+
+    # Final stdout summary
+    print(f'\n{"="*60}')
+    print('ALL RUNS COMPLETE')
+    print(f'{"="*60}')
+    for r in results:
+        print(f'  {r.precision.upper()}: {r.total_time:.3f}s total')
