@@ -14,7 +14,6 @@ import cosmos_rocm_patches  # noqa: F401
 
 import argparse
 import json
-import math
 import os
 import sys
 import time
@@ -34,16 +33,30 @@ from PIL import Image
 class Timer:
     """Accumulates named timing measurements with CUDA-synchronised boundaries.
 
+    Each named phase can be measured multiple times; all samples are stored
+    in ``run_lists`` so that mean and stddev can be computed.  The
+    ``measurements`` dict holds the *last* recorded value for convenience
+    (single-shot phases like model_loading), while ``run_lists`` holds the
+    full list of every recorded sample for that name.
+
     Usage::
 
         timer = Timer()
         with timer.measure("phase_name"):
             do_work()
-        print(timer.measurements)
+
+        # For multi-run phases:
+        for i in range(3):
+            with timer.measure("denoising"):
+                run_denoising()
+        print(timer.run_lists["denoising"])        # [1.2, 1.1, 1.3]
+        print(timer.mean("denoising"))             # 1.2
+        print(timer.stddev("denoising"))           # 0.0816...
     """
 
     def __init__(self) -> None:
         self.measurements: Dict[str, float] = {}
+        self.run_lists: Dict[str, List[float]] = {}
 
     @contextmanager
     def measure(self, name: str):
@@ -61,7 +74,21 @@ class Timer:
         finally:
             torch.cuda.synchronize()
             end = time.perf_counter()
-            self.measurements[name] = end - start
+            elapsed = end - start
+            self.measurements[name] = elapsed
+            if name not in self.run_lists:
+                self.run_lists[name] = []
+            self.run_lists[name].append(elapsed)
+
+    def mean(self, name: str) -> float:
+        """Return the arithmetic mean of all samples for *name*."""
+        samples = self.run_lists[name]
+        return float(np.mean(samples))
+
+    def stddev(self, name: str, ddof: int = 0) -> float:
+        """Return the standard deviation of all samples for *name*."""
+        samples = self.run_lists[name]
+        return float(np.std(samples, ddof=ddof))
 
 
 # ---------------------------------------------------------------------------
@@ -133,7 +160,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 # ---------------------------------------------------------------------------
 
 def _dtype_from_str(precision: str) -> torch.dtype:
-    """Map CLI precision string to a torch dtype."""
+    """Map CLI precision string to a torch dtype.
+
+    The returned dtype is the **only** dtype used for the entire pipeline
+    — never mix dtypes within a single run.
+    """
     mapping = {
         "bf16": torch.bfloat16,
         "fp16": torch.float16,
@@ -176,11 +207,15 @@ def _print_summary_table(
     for i, dt in enumerate(denoising_runs):
         label = f"denoising run {i}"
         print(f"  {label:<25} {dt:>12.2f}")
-    print(f"  {'denoising (mean±std)':<25} {denoising_mean:>7.2f} ± {denoising_stddev:.2f}")
+    print(
+        f"  {'denoising (mean±std)':<25} "
+        f"{denoising_mean:>7.2f} ± {denoising_stddev:.2f}"
+    )
     print(f"  {'postprocessing':<25} {timings['postprocessing']:>12.2f}")
     print(f"  {'-' * 25} {'-' * 12}")
     print(f"  {'total':<25} {timings['total']:>12.2f}")
-    print(f"\n  {'Precision':<25} {precision:>12}")
+    print()
+    print(f"  {'Precision':<25} {precision:>12}")
     print(f"  {'Peak VRAM (GiB)':<25} {peak_vram:>12.2f}")
     print(f"  {'Device':<25} {_get_gpu_name():>12}")
     print(f"  {'Num runs':<25} {num_runs:>12}")
@@ -192,7 +227,7 @@ def _print_summary_table(
 # ---------------------------------------------------------------------------
 
 def _validate_output(output, num_frames: int) -> bool:
-    """Validate the pipeline output.
+    """Validate the pipeline output before reporting results.
 
     Checks:
       - ``output.frames[0]`` has exactly *num_frames* frames.
@@ -215,7 +250,7 @@ def _validate_output(output, num_frames: int) -> bool:
     # --- per-frame dimensions ---
     for idx, frame in enumerate(frames):
         if isinstance(frame, Image.Image):
-            w, h = frame.size  # PIL: (width, height)
+            w, h = frame.size          # PIL: (width, height)
             channels = len(frame.getbands())
         else:
             # Assume numpy array (H, W, C)
@@ -300,9 +335,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     with timer.measure("preprocessing"):
         img = Image.open(args.input_image).convert("RGB")
         if img.size != (1280, 704):
-            print(
-                f"  Resizing image from {img.size} to (1280, 704) …"
-            )
+            print(f"  Resizing image from {img.size} to (1280, 704) …")
             img = img.resize((1280, 704), Image.LANCZOS)
 
     print(f"  preprocessing: {timer.measurements['preprocessing']:.2f}s")
@@ -318,41 +351,39 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Reset peak memory stats before the first run.
     torch.cuda.reset_peak_memory_stats(device)
 
-    denoising_runs: List[float] = []
     peak_vram_per_run: List[float] = []
     output = None  # will hold the last run's result
 
     for i in range(args.num_runs):
-        generator = torch.Generator(device=device).manual_seed(args.seed + i)
-
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
-
-        output = pipe(
-            image=img,
-            num_frames=args.num_frames,
-            num_inference_steps=args.num_steps,
-            generator=generator,
-            height=704,
-            width=1280,
+        generator = torch.Generator(device=device).manual_seed(
+            args.seed + i
         )
 
-        torch.cuda.synchronize()
-        t1 = time.perf_counter()
-
-        elapsed = t1 - t0
-        denoising_runs.append(elapsed)
+        # timer.measure("denoising") calls torch.cuda.synchronize()
+        # before BOTH time.perf_counter() reads (entry and exit).
+        with timer.measure("denoising"):
+            output = pipe(
+                image=img,
+                num_frames=args.num_frames,
+                num_inference_steps=args.num_steps,
+                generator=generator,
+                height=704,
+                width=1280,
+            )
 
         run_peak = _peak_vram_gb()
         peak_vram_per_run.append(run_peak)
 
+        elapsed = timer.run_lists["denoising"][-1]
         print(
             f"  run {i}: {elapsed:.2f}s  "
             f"(peak VRAM: {run_peak:.2f} GiB)"
         )
 
-    denoising_mean = float(np.mean(denoising_runs))
-    denoising_stddev = float(np.std(denoising_runs, ddof=0))
+    # Retrieve per-run denoising times from the Timer's accumulated list.
+    denoising_runs: List[float] = list(timer.run_lists["denoising"])
+    denoising_mean = timer.mean("denoising")
+    denoising_stddev = timer.stddev("denoising")
 
     print(
         f"Denoising: {denoising_mean:.2f} ± {denoising_stddev:.2f}s "
@@ -364,16 +395,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     validated = _validate_output(output, args.num_frames)
     if not validated:
         print("[FATAL] Output validation failed.", file=sys.stderr)
-        sys.exit(1)
+        return 1
 
     print("  Validation passed ✓")
 
     peak_vram = max(peak_vram_per_run) if peak_vram_per_run else 0.0
 
     # ------------------------------------------------------------------
-    # Phase 4 — postprocessing
+    # Phase 4 — postprocessing (only the LAST run's output is saved)
     # ------------------------------------------------------------------
-    import imageio  # noqa: E402 (deferred to avoid import-time cost)
+    import imageio  # noqa: E402  (deferred to avoid import-time cost)
 
     frames_dir = Path(args.output_dir) / f"frames_{args.precision}"
     frames_dir.mkdir(parents=True, exist_ok=True)
@@ -383,15 +414,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     with timer.measure("postprocessing"):
         frames = output.frames[0]
 
-        # Save individual PNGs
+        # Save individual PNGs ----------------------------------------
         for idx, frame in enumerate(frames):
             if not isinstance(frame, Image.Image):
                 frame = Image.fromarray(np.asarray(frame))
             frame.save(frames_dir / f"frame_{idx:04d}.png")
 
-        # Save MP4
+        # Save MP4 -----------------------------------------------------
         mp4_path = Path(args.output_dir) / f"output_{args.precision}.mp4"
-        np_frames = []
+        np_frames: List[np.ndarray] = []
         for frame in frames:
             if isinstance(frame, Image.Image):
                 np_frames.append(np.asarray(frame))
