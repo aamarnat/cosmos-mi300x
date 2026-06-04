@@ -1,0 +1,15 @@
+services:
+  cosmos:
+    build:
+      context: .
+      dockerfile: Dockerfile.rocm
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    group_add:
+      - video
+    volumes:
+      - ./models:/workspace/models
+      - ./output:/workspace/output
+    environment:
+      - HSA_OVERRIDE_GFX_VERSION=9.4.2
