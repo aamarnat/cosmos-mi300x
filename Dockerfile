@@ -65,11 +65,23 @@ COPY cosmos_rocm_patches/ /workspace/cosmos_rocm_patches/
 COPY scripts/ /workspace/scripts/
 COPY inputs/ /workspace/inputs/
 
-# Build-time GPU visibility validation: confirms PyTorch can see the ROCm
-# runtime.  On a GPU-less build host this will print "False / 0" which is
-# acceptable — it only proves the import path works.  On a GPU build host
-# (e.g., CI with device pass-through) it will confirm actual device access.
-RUN python -c "import torch; print('ROCm available:', torch.cuda.is_available()); print('GPU count:', torch.cuda.device_count())"
+# REQUIRE_GPU build-arg: controls whether the build fails when no GPU is visible.
+#   REQUIRE_GPU=0 (default) — prints GPU info but continues regardless; safe for
+#     GPU-less CI hosts where --device flags cannot be passed to docker build.
+#   REQUIRE_GPU=1 — build fails immediately if PyTorch cannot see any ROCm/HIP
+#     GPU; use this on GPU-provisioned build hosts to enforce device availability.
+ARG REQUIRE_GPU=0
+
+# Build-time GPU visibility validation.
+# Exits non-zero (failing the build) when REQUIRE_GPU=1 and no GPU is found.
+RUN python -c "
+import torch, sys, os
+available = torch.cuda.is_available()
+count = torch.cuda.device_count()
+print(f'ROCm available: {available}, GPU count: {count}')
+if os.environ.get('REQUIRE_GPU', '0') == '1' and not available:
+    sys.exit('ERROR: REQUIRE_GPU=1 but no GPU is visible to PyTorch')
+" REQUIRE_GPU=${REQUIRE_GPU}
 
 # Healthcheck: verify that at least one AMD GPU is visible via HIP/ROCm
 # through PyTorch's CUDA-compat API.  Runs every 30 s after a 10 s grace
