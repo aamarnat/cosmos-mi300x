@@ -24,16 +24,41 @@ check() {
     fi
 }
 
+# Run a Python heredoc and capture its exit code into check().
+# Usage: run_py_block <label_for_overall_block> << 'PYEOF' ... PYEOF
+# We rely on the Python block printing its own PASS/FAIL lines and exiting
+# non-zero when any sub-check fails.  We then increment the global counters
+# based solely on that exit code so the summary total is accurate.
+py_check() {
+    local label="$1"
+    local file="$2"
+    local script="$3"
+    if python3 - "$file" << EOF
+$script
+EOF
+    then
+        # Python script exited 0 — all sub-checks inside passed.
+        # Individual lines already printed; just tally one composite PASS.
+        ((PASS++)) || true
+    else
+        ((FAIL++)) || true
+    fi
+}
+
 echo "======================================================"
 echo " Verification: docker-compose.yml & run_docker.sh"
 echo "======================================================"
 echo
 
+DC="$WD/docker-compose.yml"
+RD="$WD/run_docker.sh"
+
 # ── Check 1: docker-compose.yml exists and is valid YAML ─────────────
 echo "[ 1 ] docker-compose.yml — exists and valid YAML"
-if [[ -f "$WD/docker-compose.yml" ]]; then
+if [[ -f "$DC" ]]; then
     check "docker-compose.yml exists" "pass"
-    if python3 -c "import yaml; yaml.safe_load(open('$WD/docker-compose.yml'))" 2>/dev/null; then
+    # Pass path via sys.argv to avoid breakage on paths containing quotes
+    if python3 -c "import yaml, sys; yaml.safe_load(open(sys.argv[1]))" "$DC" 2>/dev/null; then
         check "docker-compose.yml is valid YAML" "pass"
     else
         check "docker-compose.yml is valid YAML" "fail"
@@ -46,8 +71,6 @@ echo
 
 # ── Check 2: All 6 required flags in docker-compose.yml ──────────────
 echo "[ 2 ] docker-compose.yml — all 6 required GPU flags"
-DC="$WD/docker-compose.yml"
-
 python3 - "$DC" << 'PYEOF'
 import sys, yaml
 
@@ -80,38 +103,46 @@ results["cap_add contains SYS_PTRACE"] = any(str(c) == "SYS_PTRACE" for c in cap
 security_opt = svc.get("security_opt", [])
 results["security_opt contains seccomp=unconfined"] = any("seccomp=unconfined" in str(s) for s in security_opt)
 
-pass_count = 0
+green = "\033[0;32m"; red = "\033[0;31m"; nc = "\033[0m"
 fail_count = 0
 for label, ok in results.items():
     status = "PASS" if ok else "FAIL"
-    color  = "\033[0;32m" if ok else "\033[0;31m"
-    nc     = "\033[0m"
+    color  = green if ok else red
     print(f"  {color}{status}{nc}  {label}")
-    if ok:
-        pass_count += 1
-    else:
+    if not ok:
         fail_count += 1
 
 sys.exit(0 if fail_count == 0 else 1)
 PYEOF
-[[ $? -eq 0 ]] || true   # individual PASSes/FAILs printed above; we collect below
+check2_rc=$?
+if [[ $check2_rc -eq 0 ]]; then
+    ((PASS++)) || true
+else
+    ((FAIL++)) || true
+fi
 echo
 
 # ── Check 3: shm_size is "16g" ────────────────────────────────────────
 echo "[ 3 ] docker-compose.yml — shm_size is \"16g\""
 python3 - "$DC" << 'PYEOF'
-import sys, yaml, re
+import sys, yaml
 path = sys.argv[1]
 doc  = yaml.safe_load(open(path))
 services = doc.get("services", {})
 svc = next(iter(services.values())) if services else {}
 shm = str(svc.get("shm_size", "")).lower()
 ok = shm == "16g"
-color = "\033[0;32m" if ok else "\033[0;31m"
-nc    = "\033[0m"
+green = "\033[0;32m"; red = "\033[0;31m"; nc = "\033[0m"
+color = green if ok else red
 print(f"  {color}{'PASS' if ok else 'FAIL'}{nc}  shm_size == \"16g\" (got: \"{shm}\")")
 sys.exit(0 if ok else 1)
 PYEOF
+check3_rc=$?
+if [[ $check3_rc -eq 0 ]]; then
+    ((PASS++)) || true
+else
+    ((FAIL++)) || true
+fi
 echo
 
 # ── Check 4: Volume mounts for /models and outputs ───────────────────
@@ -130,19 +161,26 @@ fail = 0
 
 ok1 = "/models" in vols_str
 print(f"  {(green+'PASS') if ok1 else (red+'FAIL')}{nc}  volume mount for /models")
-if not ok1: fail += 1
+if not ok1:
+    fail += 1
 
 ok2 = "outputs" in vols_str
 print(f"  {(green+'PASS') if ok2 else (red+'FAIL')}{nc}  volume mount for outputs")
-if not ok2: fail += 1
+if not ok2:
+    fail += 1
 
 sys.exit(0 if fail == 0 else 1)
 PYEOF
+check4_rc=$?
+if [[ $check4_rc -eq 0 ]]; then
+    ((PASS++)) || true
+else
+    ((FAIL++)) || true
+fi
 echo
 
 # ── Check 5: run_docker.sh exists and is executable ──────────────────
 echo "[ 5 ] run_docker.sh — exists and is executable"
-RD="$WD/run_docker.sh"
 if [[ -f "$RD" ]]; then
     check "run_docker.sh exists" "pass"
 else
@@ -176,8 +214,8 @@ echo
 
 # ── Check 7: run_docker.sh validates /dev/kfd ────────────────────────
 echo "[ 7 ] run_docker.sh — validates /dev/kfd existence"
-if grep -qE '(\-e\s+|test\s+|\[\[?\s+).*\/dev\/kfd|\/dev\/kfd.*(\-e|\[\[?)' "$RD" || \
-   grep -qP '\-e /dev/kfd|\! -e /dev/kfd|\[\[ -e /dev/kfd|\[ -e /dev/kfd|/dev/kfd.*not found|not found.*dev.kfd' "$RD"; then
+if grep -qE '(\-e[[:space:]]+|test[[:space:]]+|\[\[?[[:space:]]+).*\/dev\/kfd|\/dev\/kfd.*(\-e|\[\[?)' "$RD" || \
+   grep -qE '\-e /dev/kfd|! -e /dev/kfd|\[\[ -e /dev/kfd|\[ -e /dev/kfd|/dev/kfd.*not found|not found.*dev.kfd' "$RD"; then
     check "/dev/kfd existence check logic present" "pass"
 else
     check "/dev/kfd existence check logic present" "fail"
@@ -191,7 +229,7 @@ if grep -qE '(\-\-help|-h)' "$RD"; then
 else
     check "--help / -h flag handled" "fail"
 fi
-if grep -qiE 'usage\(\)|function usage|usage\s*\(\)' "$RD"; then
+if grep -qE 'usage\s*\(\)' "$RD"; then
     check "usage() function defined" "pass"
 else
     check "usage() function defined" "fail"
@@ -231,48 +269,17 @@ echo
 
 # ── Summary ──────────────────────────────────────────────────────────
 echo "======================================================"
-echo " Re-tallying results (check 2-4 via subprocess)…"
+echo " Results"
 echo "======================================================"
 echo
-
-# Re-run checks 2-4 in-process so we can count properly
-python3 - "$DC" << 'PYEOF'
-import sys, yaml
-
-path = sys.argv[1]
-doc  = yaml.safe_load(open(path))
-services = doc.get("services", {})
-svc = next(iter(services.values())) if services else {}
-
-checks = {}
-
-# ── Check 2 ──────────────────────────────────────────────────────────
-devices = svc.get("devices", [])
-checks["devices contains /dev/kfd"]                     = any("/dev/kfd" in str(d) for d in devices)
-checks["devices contains /dev/dri"]                     = any("/dev/dri" in str(d) for d in devices)
-group_add = svc.get("group_add", [])
-checks["group_add contains 'video'"]                    = any(str(g) == "video" for g in group_add)
-checks["ipc: host"]                                     = svc.get("ipc","") == "host"
-cap_add = svc.get("cap_add", [])
-checks["cap_add contains SYS_PTRACE"]                   = any(str(c) == "SYS_PTRACE" for c in cap_add)
-security_opt = svc.get("security_opt", [])
-checks["security_opt contains seccomp=unconfined"]      = any("seccomp=unconfined" in str(s) for s in security_opt)
-
-# ── Check 3 ──────────────────────────────────────────────────────────
-shm = str(svc.get("shm_size","")).lower()
-checks["shm_size == '16g'"]                             = shm == "16g"
-
-# ── Check 4 ──────────────────────────────────────────────────────────
-volumes = svc.get("volumes",[])
-vols_str = " ".join(str(v) for v in volumes)
-checks["volume mount for /models"]                      = "/models" in vols_str
-checks["volume mount for outputs"]                      = "outputs" in vols_str
-
-passed = sum(1 for v in checks.values() if v)
-failed = sum(1 for v in checks.values() if not v)
-print(f"  Checks 2-4 sub-total: {passed} pass, {failed} fail")
-sys.exit(0 if failed == 0 else 1)
-PYEOF
-
+echo "  Total PASS: ${PASS}"
+echo "  Total FAIL: ${FAIL}"
 echo
-echo "======================================================"
+
+if [[ "${FAIL}" -gt 0 ]]; then
+    echo -e "  ${red}OVERALL: FAIL${nc}  (${FAIL} check(s) failed)"
+    exit 1
+else
+    echo -e "  ${green}OVERALL: PASS${nc}  (all checks passed)"
+    exit 0
+fi
