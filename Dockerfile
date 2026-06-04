@@ -74,14 +74,14 @@ ARG REQUIRE_GPU=0
 
 # Build-time GPU visibility validation.
 # Exits non-zero (failing the build) when REQUIRE_GPU=1 and no GPU is found.
-RUN python -c "
-import torch, sys, os
-available = torch.cuda.is_available()
-count = torch.cuda.device_count()
-print(f'ROCm available: {available}, GPU count: {count}')
-if os.environ.get('REQUIRE_GPU', '0') == '1' and not available:
-    sys.exit('ERROR: REQUIRE_GPU=1 but no GPU is visible to PyTorch')
-" REQUIRE_GPU=${REQUIRE_GPU}
+RUN python -c "\
+import torch, sys, os\n\
+available = torch.cuda.is_available()\n\
+count = torch.cuda.device_count()\n\
+print(f'ROCm available: {available}, GPU count: {count}')\n\
+if os.environ.get('REQUIRE_GPU', '0') == '1' and not available:\n\
+    sys.exit('ERROR: REQUIRE_GPU=1 but no GPU is visible to PyTorch')\n\
+"
 
 # Healthcheck: verify that at least one AMD GPU is visible via HIP/ROCm
 # through PyTorch's CUDA-compat API.  Runs every 30 s after a 10 s grace
