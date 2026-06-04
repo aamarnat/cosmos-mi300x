@@ -494,21 +494,43 @@ bert_padding = _bert_padding_module
 # ---------------------------------------------------------------------------
 # 6. sys.modules registration
 #    Must be last so that the module object is fully populated first.
+#    Always overwrites any existing entries so this shim takes precedence
+#    over a real flash_attn installation that may be present on the system.
 # ---------------------------------------------------------------------------
 
-_this = sys.modules[__name__]
+_current_module = sys.modules[__name__]
 
-# Cover the top-level package and the most common sub-module paths used by
-# Cosmos / third-party code that ``from flash_attn.X import Y``.
-for _key in [
-    "flash_attn",
-    "flash_attn.flash_attn_interface",
-    "flash_attn.modules",
-    "flash_attn.modules.mha",
-]:
-    sys.modules[_key] = _this
+# ── flash_attn (top-level) ──────────────────────────────────────────────────
+# The shim file itself becomes the ``flash_attn`` package.  All public
+# symbols (flash_attn_func, FlashAttention, …) are already attributes of
+# this module object, so no extra assignment is needed here.
+sys.modules["flash_attn"] = _current_module
 
-# Register the bert_padding sub-module under its canonical dotted name so
-# that ``from flash_attn.bert_padding import unpad_input`` resolves correctly
+# ── flash_attn.flash_attn_interface ────────────────────────────────────────
+# A dedicated ModuleType so that attribute lookup only exposes the interface
+# symbols rather than the full shim namespace.
+_interface_mod = types.ModuleType("flash_attn.flash_attn_interface")
+_interface_mod.flash_attn_func        = flash_attn_func        # type: ignore[attr-defined]
+_interface_mod.flash_attn_varlen_func = flash_attn_varlen_func  # type: ignore[attr-defined]
+_interface_mod.flash_attn_with_kvcache = flash_attn_with_kvcache  # type: ignore[attr-defined]
+sys.modules["flash_attn.flash_attn_interface"] = _interface_mod
+
+# ── flash_attn.bert_padding ────────────────────────────────────────────────
+# _bert_padding_module was built in section 5 above; register it here so
+# that ``from flash_attn.bert_padding import unpad_input, pad_input`` works
 # regardless of import order.
 sys.modules["flash_attn.bert_padding"] = _bert_padding_module
+
+# ── flash_attn.flash_attn_triton ───────────────────────────────────────────
+# Cosmos may probe for this sub-module's existence without actually calling
+# anything in it.  An empty ModuleType satisfies the import machinery.
+_triton_mod = types.ModuleType("flash_attn.flash_attn_triton")
+sys.modules["flash_attn.flash_attn_triton"] = _triton_mod
+
+# ── flash_attn.modules / flash_attn.modules.mha ───────────────────────────
+# Some Cosmos components do ``from flash_attn.modules.mha import FlashAttention``.
+# Point both paths back to the current module which exposes FlashAttention.
+_modules_mod = types.ModuleType("flash_attn.modules")
+_modules_mod.mha = _current_module  # type: ignore[attr-defined]
+sys.modules["flash_attn.modules"]     = _modules_mod
+sys.modules["flash_attn.modules.mha"] = _current_module
