@@ -26,6 +26,10 @@ def main():
     import torch
 
     # ── Step 3a — Capture the canonical PyTorch version ONCE ────────────
+    # torch.version.__version__ and torch.__version__ are the same object;
+    # we use torch.__version__ because it is the public API that exists in
+    # every PyTorch release (torch.version.version was added later and may
+    # not be present in all builds).
     pytorch_version = torch.__version__  # e.g. "2.11.0+cpu"
 
     # ── GPU ──────────────────────────────────────────────────────────────
@@ -112,6 +116,16 @@ def main():
 
     # ── Anomaly detection ────────────────────────────────────────────────
     anomalies: list[str] = []
+
+    # Check: GPU not detected
+    if gpu_count == 0 or gpu_name == "N/A":
+        anomalies.append(
+            f"GPU not detected (count={gpu_count}, name={gpu_name}). "
+            f"The cosmos section references 'sdpa (torch SDPA → AMD CK kernels)' "
+            f"which implies GPU/ROCm execution, but no GPU is visible to PyTorch in "
+            f"this environment. This is expected when collecting system info outside "
+            f"the ROCm Docker container."
+        )
 
     # Check A — CPU-only PyTorch
     if not gpu_available:
