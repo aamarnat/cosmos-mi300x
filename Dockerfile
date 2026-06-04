@@ -55,7 +55,8 @@ RUN pip install --no-cache-dir \
 # Clone the Cosmos Predict 2.5 repo at a known location.
 # We clone (not pip install) so that ROCm compatibility patches can be
 # applied in-place by the files copied below.
-RUN git clone https://github.com/nvidia-cosmos/cosmos-predict2.5 /workspace/cosmos-predict2.5
+RUN git clone https://github.com/nvidia-cosmos/cosmos-predict2.5 /workspace/cosmos-predict2.5 \
+    && cd /workspace/cosmos-predict2.5 && git checkout 441b89740d91922737008a61e7f71407d47944e7
 
 WORKDIR /workspace
 
@@ -63,6 +64,12 @@ WORKDIR /workspace
 COPY cosmos_rocm_patches/ /workspace/cosmos_rocm_patches/
 COPY scripts/ /workspace/scripts/
 COPY inputs/ /workspace/inputs/
+
+# Build-time GPU visibility validation: confirms PyTorch can see the ROCm
+# runtime.  On a GPU-less build host this will print "False / 0" which is
+# acceptable — it only proves the import path works.  On a GPU build host
+# (e.g., CI with device pass-through) it will confirm actual device access.
+RUN python -c "import torch; print('ROCm available:', torch.cuda.is_available()); print('GPU count:', torch.cuda.device_count())"
 
 # Healthcheck: verify that at least one AMD GPU is visible via HIP/ROCm
 # through PyTorch's CUDA-compat API.  Runs every 30 s after a 10 s grace
