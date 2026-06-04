@@ -10,12 +10,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-echo "=== Running BF16 inference ==="
+echo "===== Running BF16 inference ====="
 python /workspace/scripts/run_inference.py --precision bf16 --num_runs "$NUM_RUNS" "${ARGS[@]+"${ARGS[@]}"}"
 
 echo ""
-echo "=== Running FP16 inference ==="
+echo "===== Running FP16 inference ====="
 python /workspace/scripts/run_inference.py --precision fp16 --num_runs "$NUM_RUNS" "${ARGS[@]+"${ARGS[@]}"}"
 
 echo ""
-echo "=== Both precisions completed ==="
+echo "===== All runs complete ====="
