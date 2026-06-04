@@ -31,7 +31,7 @@ from typing import List, Tuple
 # Paths
 # ---------------------------------------------------------------------------
 
-OUTPUT_DIR   = "./output"
+OUTPUT_DIR   = "/workspace/output"
 REPORT_PATH  = os.path.join(OUTPUT_DIR, "cosmos_benchmark_results.md")
 BF16_VIDEO   = os.path.join(OUTPUT_DIR, "cosmos_bf16.mp4")
 FP16_VIDEO   = os.path.join(OUTPUT_DIR, "cosmos_fp16.mp4")
