@@ -37,10 +37,10 @@ check() {
     shift 2
     # remaining args forwarded verbatim to grep
     if grep -q "$@" -- "$file" 2>/dev/null; then
-        printf "${GREEN}PASS${RESET}  %s\n" "$label"
+        printf '%bPASS%b  %s\n' "$GREEN" "$RESET" "$label"
         (( PASS++ )) || true
     else
-        printf "${RED}FAIL${RESET}  %s\n" "$label"
+        printf '%bFAIL%b  %s\n' "$RED" "$RESET" "$label"
         (( FAIL++ )) || true
     fi
 }
@@ -54,10 +54,10 @@ file_exists() {
     local label="$1"
     local file="$2"
     if [[ -f "$file" ]]; then
-        printf "${GREEN}PASS${RESET}  %s\n" "$label"
+        printf '%bPASS%b  %s\n' "$GREEN" "$RESET" "$label"
         (( PASS++ )) || true
     else
-        printf "${RED}FAIL${RESET}  %s\n" "$label"
+        printf '%bFAIL%b  %s\n' "$RED" "$RESET" "$label"
         (( FAIL++ )) || true
     fi
 }
@@ -69,8 +69,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOCKERFILE="${SCRIPT_DIR}/Dockerfile.rocm"
 COMPOSE="${SCRIPT_DIR}/docker-compose.yml"
 
-printf "\n${BOLD}=== Docker file static verification ===${RESET}\n\n"
-printf "${BOLD}--- Dockerfile.rocm ---${RESET}\n"
+printf '\n%b=== Docker file static verification ===%b\n\n' "$BOLD" "$RESET"
+printf '%b--- Dockerfile.rocm ---%b\n' "$BOLD" "$RESET"
 
 # 1. File exists
 file_exists \
@@ -154,7 +154,7 @@ check \
     -F \
     'CMD ["python", "benchmark.py"]'
 
-printf "\n${BOLD}--- docker-compose.yml ---${RESET}\n"
+printf '\n%b--- docker-compose.yml ---%b\n' "$BOLD" "$RESET"
 
 # 11. File exists
 file_exists \
@@ -214,12 +214,12 @@ check \
 # Summary
 # ---------------------------------------------------------------------------
 TOTAL=$(( PASS + FAIL ))
-printf "\n${BOLD}=== Results: ${PASS}/${TOTAL} checks passed ===${RESET}\n\n"
+printf '\n%b=== Results: %d/%d checks passed ===%b\n\n' "$BOLD" "$PASS" "$TOTAL" "$RESET"
 
 if [[ $FAIL -eq 0 ]]; then
-    printf "${GREEN}All checks passed.${RESET}\n\n"
+    printf '%bAll checks passed.%b\n\n' "$GREEN" "$RESET"
     exit 0
 else
-    printf "${RED}${FAIL} check(s) failed. Review the FAIL lines above.${RESET}\n\n"
+    printf '%b%d check(s) failed. Review the FAIL lines above.%b\n\n' "$RED" "$FAIL" "$RESET"
     exit 1
 fi
