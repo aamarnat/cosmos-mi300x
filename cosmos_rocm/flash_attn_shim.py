@@ -405,7 +405,20 @@ def unpad_input(
     """
     # Step A — Normalize mask to 2D
     if attention_mask.dim() == 1:
-        mask_2d = attention_mask.unsqueeze(0)  # (1, seqlen)
+        # Disambiguate: shape (batch,) means lengths, shape (seqlen,) means
+        # a uniform boolean mask.  When the 1-D size matches the batch dim of
+        # hidden_states we treat it as lengths; otherwise as a token mask.
+        batch_size = hidden_states.shape[0]
+        seqlen = hidden_states.shape[1]
+        if attention_mask.shape[0] == batch_size and attention_mask.shape[0] != seqlen:
+            # 1-D lengths tensor — expand to boolean 2-D mask
+            lengths = attention_mask
+            mask_2d = (
+                torch.arange(seqlen, device=hidden_states.device).unsqueeze(0)
+                < lengths.unsqueeze(1)
+            )  # (batch, seqlen) bool
+        else:
+            mask_2d = attention_mask.unsqueeze(0)  # (1, seqlen)
     else:
         mask_2d = attention_mask  # already (batch, seqlen)
 
