@@ -1,17 +1,19 @@
 """
 collect_sysinfo.py
-------------------
-Standalone, importable module that collects system information relevant to
-ROCm / PyTorch GPU environments and returns it as a plain dictionary.
+==================
+Standalone, importable Python module that collects system information
+(GPU, ROCm, PyTorch, Python, driver) and returns it as a dictionary.
 
-All hardware queries are wrapped in try/except so the module is safe to
-import on any system — with or without a GPU or ROCm installation.
+Every hardware query is wrapped in try/except so the module never crashes,
+even on a machine without a GPU, ROCm stack, or AMD drivers installed.
 
-Usage as a library:
+Usage
+-----
+    # As a library
     from collect_sysinfo import collect_system_info
     info = collect_system_info()
 
-Usage from the command line:
+    # Standalone
     python collect_sysinfo.py
 """
 
@@ -20,15 +22,18 @@ import os
 import subprocess
 import sys
 
-import torch
+try:
+    import torch
+except ImportError:  # pragma: no cover
+    torch = None  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
-# Internal helpers
+# Private helper functions
 # ---------------------------------------------------------------------------
 
 def _gpu_model() -> str:
-    """Return the name of CUDA/ROCm device 0, or 'N/A'."""
+    """Return the name of the first CUDA/ROCm GPU, or 'N/A'."""
     try:
         return torch.cuda.get_device_name(0)
     except Exception:
@@ -36,41 +41,42 @@ def _gpu_model() -> str:
 
 
 def _gpu_memory_gb() -> float:
-    """Return total GPU memory in GiB (1 decimal place), or 0.0."""
+    """Return total GPU memory in GiB (rounded to 1 decimal), or 0.0."""
     try:
-        total = torch.cuda.get_device_properties(0).total_memory
-        return round(total / (1024 ** 3), 1)
+        total_bytes = torch.cuda.get_device_properties(0).total_memory
+        return round(total_bytes / (1024 ** 3), 1)
     except Exception:
         return 0.0
 
 
 def _rocm_version() -> str:
+    """Return the ROCm version string.
+
+    Strategy:
+      1. ``torch.version.hip`` (set when PyTorch is built for ROCm).
+      2. Parse the output of ``/opt/rocm/bin/rocminfo`` for a line that
+         contains "ROCm" or a version pattern.
+      3. Fallback: ``'N/A'``.
     """
-    Attempt to determine the ROCm version using (in order):
-      1. torch.version.hip  (set when PyTorch was built against ROCm)
-      2. Parsing the output of ``/opt/rocm/bin/rocminfo``
-      3. Fallback: 'N/A'
-    """
-    # --- strategy 1: torch.version.hip ---
+    # --- attempt 1: torch.version.hip ---
     try:
-        hip_ver = torch.version.hip  # type: ignore[attr-defined]
-        if hip_ver:
-            return hip_ver.strip()
+        hip = getattr(torch, "version", None) and getattr(torch.version, "hip", None)
+        if hip:
+            return str(hip)
     except Exception:
         pass
 
-    # --- strategy 2: rocminfo ---
+    # --- attempt 2: rocminfo CLI ---
     try:
-        result = subprocess.run(
+        output = subprocess.check_output(
             ["/opt/rocm/bin/rocminfo"],
-            capture_output=True,
-            text=True,
+            stderr=subprocess.STDOUT,
             timeout=10,
-        )
-        for line in result.stdout.splitlines():
-            # rocminfo prints lines like:  ROCk module version:  6.3.0
-            if "ROCk module version" in line or "ROCm version" in line.lower():
-                parts = line.split(":")
+        ).decode("utf-8", errors="replace")
+        for line in output.splitlines():
+            if "ROCm" in line or "rocm" in line:
+                # Typical line: "ROCm Runtime Version: 5.7.1"
+                parts = line.strip().split(":")
                 if len(parts) >= 2:
                     return parts[-1].strip()
     except Exception:
@@ -80,60 +86,71 @@ def _rocm_version() -> str:
 
 
 def _pytorch_version() -> str:
-    """Return the PyTorch version string."""
+    """Return ``torch.__version__``, or ``'N/A'``."""
     try:
         return torch.__version__
     except Exception:
         return "N/A"
 
 
-def _python_version() -> dict:
-    """
-    Return both the short version string (e.g. '3.12.3') and the full
-    sys.version string (which includes build metadata).
-    """
+def _python_version() -> str:
+    """Return short Python version string like ``'3.10.12'``."""
     try:
-        short = sys.version.split()[0]
-        full = sys.version
-        return {"short": short, "full": full}
+        return sys.version.split()[0]
     except Exception:
-        return {"short": "N/A", "full": "N/A"}
+        return "N/A"
 
 
 def _driver_version() -> str:
+    """Return the GPU kernel driver version.
+
+    Strategy (tried in order):
+      1. Run ``rocm-smi --showdriverversion`` and parse the output for a
+         line containing "Driver version" (or similar) to extract the
+         version value.
+      2. Read ``/sys/module/amdgpu/version``.
+      3. Read ``/sys/class/drm/card0/device/uevent`` and look for a
+         ``DRIVER=`` line.
+      4. Fallback: ``'N/A'``.
     """
-    Attempt to determine the GPU driver version using (in order):
-      1. ``rocm-smi --showdriverversion``
-      2. Reading /sys/class/drm/card0/device/vendor (vendor id, not version,
-         but useful as a last-resort signal)
-      3. Fallback: 'N/A'
-    """
-    # --- strategy 1: rocm-smi ---
+    # --- attempt 1: rocm-smi ---
     try:
-        result = subprocess.run(
+        output = subprocess.check_output(
             ["rocm-smi", "--showdriverversion"],
-            capture_output=True,
-            text=True,
+            stderr=subprocess.STDOUT,
             timeout=10,
-        )
-        for line in result.stdout.splitlines():
-            # Typical output line: "Driver version: 6.7.8"  or
-            #                      "HSA Driver Version: ..."
-            lower = line.lower()
-            if "driver version" in lower or "driver:" in lower:
+        ).decode("utf-8", errors="replace")
+        for line in output.splitlines():
+            lowered = line.lower()
+            if "driver version" in lowered or "driver" in lowered:
+                # Typical formats:
+                #   "Driver version: 6.2.4"
+                #   "Driver Version:      6.2.4"
                 parts = line.split(":")
                 if len(parts) >= 2:
-                    value = parts[-1].strip()
-                    if value:
-                        return value
+                    version_str = parts[-1].strip()
+                    if version_str:
+                        return version_str
     except Exception:
         pass
 
-    # --- strategy 2: sysfs vendor file (last resort) ---
+    # --- attempt 2: sysfs amdgpu module version ---
     try:
-        vendor_path = "/sys/class/drm/card0/device/vendor"
-        with open(vendor_path, "r") as fh:
-            return fh.read().strip()
+        with open("/sys/module/amdgpu/version", "r") as fh:
+            version_str = fh.read().strip()
+            if version_str:
+                return version_str
+    except Exception:
+        pass
+
+    # --- attempt 3: drm uevent ---
+    try:
+        with open("/sys/class/drm/card0/device/uevent", "r") as fh:
+            for line in fh:
+                if line.startswith("DRIVER="):
+                    driver_name = line.strip().split("=", 1)[1]
+                    if driver_name:
+                        return driver_name
     except Exception:
         pass
 
@@ -141,12 +158,12 @@ def _driver_version() -> str:
 
 
 def _pytorch_rocm_arch() -> str:
-    """Return PYTORCH_ROCM_ARCH env var, or 'N/A'."""
+    """Return the ``PYTORCH_ROCM_ARCH`` environment variable, or ``'N/A'``."""
     return os.environ.get("PYTORCH_ROCM_ARCH", "N/A")
 
 
 def _hsa_override_gfx_version() -> str:
-    """Return HSA_OVERRIDE_GFX_VERSION env var, or 'N/A'."""
+    """Return the ``HSA_OVERRIDE_GFX_VERSION`` env var, or ``'N/A'``."""
     return os.environ.get("HSA_OVERRIDE_GFX_VERSION", "N/A")
 
 
@@ -155,38 +172,41 @@ def _hsa_override_gfx_version() -> str:
 # ---------------------------------------------------------------------------
 
 def collect_system_info() -> dict:
-    """
-    Collect system / hardware information and return it as a dictionary.
+    """Collect system information and return it as a dictionary.
 
-    Keys
-    ----
-    gpu_model               : str   — device name from torch.cuda
-    gpu_memory_gb           : float — total GPU memory in GiB (1 dp)
-    rocm_version            : str   — ROCm / HIP version
-    pytorch_version         : str   — torch.__version__
-    python_version          : str   — short form, e.g. '3.12.3'
-    python_version_full     : str   — full sys.version string
-    driver_version          : str   — GPU kernel driver version
-    pytorch_rocm_arch       : str   — PYTORCH_ROCM_ARCH env var
-    hsa_override_gfx_version: str   — HSA_OVERRIDE_GFX_VERSION env var
-    """
-    py = _python_version()
+    Every value is guaranteed to be populated — hardware look-ups that fail
+    will return ``'N/A'`` (strings) or ``0.0`` (numeric fields) instead of
+    raising an exception.
 
+    Returns
+    -------
+    dict
+        A dictionary with the following keys:
+        - gpu_model
+        - gpu_memory_gb
+        - driver_version
+        - rocm_version
+        - pytorch_version
+        - python_version
+        - python_version_full
+        - pytorch_rocm_arch
+        - hsa_override_gfx_version
+    """
     return {
         "gpu_model": _gpu_model(),
         "gpu_memory_gb": _gpu_memory_gb(),
+        "driver_version": _driver_version(),
         "rocm_version": _rocm_version(),
         "pytorch_version": _pytorch_version(),
-        "python_version": py["short"],
-        "python_version_full": py["full"],
-        "driver_version": _driver_version(),
+        "python_version": _python_version(),
+        "python_version_full": sys.version,
         "pytorch_rocm_arch": _pytorch_rocm_arch(),
         "hsa_override_gfx_version": _hsa_override_gfx_version(),
     }
 
 
 # ---------------------------------------------------------------------------
-# CLI entry-point
+# Standalone entry point
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
