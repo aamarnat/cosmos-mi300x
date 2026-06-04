@@ -15,25 +15,24 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Launch the ${IMAGE} container with AMD MI300X GPU support.
+Launch an MI300X development container with ROCm GPU pass-through.
 
 Options:
   --model-dir PATH   Host path mounted to /models inside the container
-                     (default: ${MODEL_DIR})
-  --gpu-id INT       Index of the GPU to expose via HIP_VISIBLE_DEVICES
-                     (default: ${GPU_ID})
+                     (default: /models)
+  --gpu-id INT       Physical GPU device index to expose via HIP_VISIBLE_DEVICES
+                     (default: 0)
   --cmd "CMD"        Command to run inside the container
                      (default: bash)
   --help, -h         Show this help message and exit
 
 Examples:
-  # Run with defaults (GPU 0, /models, interactive bash)
+  # Launch with defaults (GPU 0, interactive bash shell)
   $(basename "$0")
 
-  # Run with all flags specified
-  $(basename "$0") --model-dir /data/weights --gpu-id 2 --cmd "python3 train.py --epochs 10"
+  # Launch with all flags specified
+  $(basename "$0") --model-dir /data/my-models --gpu-id 2 --cmd "python3 train.py --epochs 10"
 EOF
-    exit 0
 }
 
 # ── Argument parsing ───────────────────────────────────────────────────
@@ -53,6 +52,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --help|-h)
             usage
+            exit 0
             ;;
         *)
             echo "Unknown option: $1" >&2
