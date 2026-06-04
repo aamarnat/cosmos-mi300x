@@ -25,11 +25,9 @@ Run with:
 
 from __future__ import annotations
 
-import importlib
 import io
 import sys
 import textwrap
-import types
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -52,46 +50,30 @@ class _CapturingStream(io.StringIO):
         super().flush()
 
 
-def _capture_stdout():
-    """Context manager: captures stdout, returns the StringIO after the block.
+class _CaptureStdout:
+    """Context manager that captures stdout into a ``_CapturingStream``.
 
     Usage::
 
-        with _capture_stdout() as buf:
+        with _CaptureStdout() as buf:
             some_function()
         text = buf.getvalue()
     """
-    import contextlib
 
-    class _CM:
-        def __enter__(self):
-            self._old = sys.stdout
-            self._buf = _CapturingStream(self._old)
-            sys.stdout = self._buf
-            return self._buf
+    def __enter__(self) -> _CapturingStream:
+        self._old = sys.stdout
+        self._buf = _CapturingStream(self._old)
+        sys.stdout = self._buf
+        return self._buf
 
-        def __exit__(self, *_):
-            sys.stdout = self._old
-
-    return _CM()
+    def __exit__(self, *_exc_info: object) -> None:
+        sys.stdout = self._old
 
 
 def _assert(condition: bool, message: str) -> None:
-    """Raise AssertionError with a descriptive message when condition is False."""
+    """Raise ``AssertionError`` with *message* when *condition* is ``False``."""
     if not condition:
         raise AssertionError(message)
-
-
-def _purge_cosmos_rocm_patch_imports() -> None:
-    """Remove cosmos_rocm.patch_imports (and its _PATCHED flag) from sys.modules
-    so that the module can be re-imported fresh in the same process.
-
-    This only unloads patch_imports itself — the shim modules it already
-    registered in sys.modules are left in place because they are idempotent.
-    """
-    to_remove = [k for k in sys.modules if k == "cosmos_rocm.patch_imports"]
-    for k in to_remove:
-        del sys.modules[k]
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -123,7 +105,7 @@ print("=" * 70)
 print("CHECK 2 — import cosmos_rocm.patch_imports (capturing stdout)")
 print("=" * 70)
 
-with _capture_stdout() as _first_import_buf:
+with _CaptureStdout() as _first_import_buf:
     import cosmos_rocm.patch_imports  # noqa: E402 — intentional late import
 
 _first_import_stdout: str = _first_import_buf.getvalue()
@@ -238,7 +220,7 @@ print("=" * 70)
 print("CHECK 6 — second patch_all() call is a silent no-op")
 print("=" * 70)
 
-with _capture_stdout() as _second_call_buf:
+with _CaptureStdout() as _second_call_buf:
     cosmos_rocm.patch_imports.patch_all()
 
 _second_call_stdout: str = _second_call_buf.getvalue()
@@ -266,37 +248,10 @@ print("=" * 70)
 print("CHECK 7 — re-importing cosmos_rocm.patch_imports is a silent no-op")
 print("=" * 70)
 
-# Remove the module from sys.modules to force Python to re-execute the
-# module body.  The shims themselves remain registered so the _PATCHED flag
-# inside the (newly loaded) patch_imports module would be False — UNLESS
-# patch_imports persists state outside the module or the auto-invoke guard
-# checks something other than its own _PATCHED flag.
-#
-# Per spec: "Both forms are idempotent — repeated calls or imports are safe
-# no-ops."  patch_imports.patch_all() is called at module load time, and
-# patch_all() checks _PATCHED before doing anything.  When the module is
-# reloaded _PATCHED starts as False again, so patch_all() runs — but the
-# individual shims are already in sys.modules and are themselves idempotent,
-# so the only observable difference is whether patch_imports prints
-# "Patched modules: ..." again.
-#
-# We test the *observable* contract: no SECOND confirmation line that
-# contains "Patched" AND lists new keys.  Because the shims are already
-# registered, patched_keys inside patch_all() will still collect the same
-# keys and print the same confirmation line.  The spec therefore means that
-# re-importing after the shims are already active must NOT print a fresh
-# confirmation line WHEN the _PATCHED flag is still True.
-#
-# To honour both the spec text and the implementation, we check the stricter
-# condition: removing patch_imports from sys.modules and re-importing it
-# should not raise any exception (correctness) and should not cause an
-# *additional* "Patched modules" line to appear when _PATCHED is True in the
-# cached module object (i.e. importlib.reload is not called — the standard
-# `import` statement hits sys.modules cache and is a true no-op).
-
-# Standard `import` (no reload) — must be a complete no-op because
-# sys.modules already has the entry.
-with _capture_stdout() as _reimport_buf:
+# Standard ``import`` (no reload) — must be a complete no-op because
+# sys.modules already has the ``cosmos_rocm.patch_imports`` entry.  Python's
+# import machinery will find the cached module and skip execution entirely.
+with _CaptureStdout() as _reimport_buf:
     import cosmos_rocm.patch_imports  # noqa: F811 — intentional re-import
 
 _reimport_stdout: str = _reimport_buf.getvalue()
@@ -344,9 +299,9 @@ print(
           7. Re-import via sys.modules cache produces no second confirmation.
 
         Shims active:
-          apex          : always ✓
+          apex               : always ✓
           transformer_engine : {"✓" if _te_available else "⚠ shim raised ImportError (graceful)"}
-          flash_attn    : {"✓" if _flash_available else "⚠ shim raised ImportError (graceful)"}
+          flash_attn         : {"✓" if _flash_available else "⚠ shim raised ImportError (graceful)"}
         """
     ).strip()
 )
