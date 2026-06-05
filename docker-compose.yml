@@ -1,11 +1,11 @@
-version: '3.8'
+version: "3.8"
 
 services:
   cosmos-predict:
     build:
       context: .
       dockerfile: Dockerfile
-    image: cosmos-predict-rocm:latest
+    image: cosmos-predict-rocm:rocm6.2.3-pt2.3.0
     ipc: host
     network_mode: host
     volumes:
