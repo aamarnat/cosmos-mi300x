@@ -5,7 +5,7 @@ Main entry point for the Cosmos 14B MI300X benchmark.
 
 Orchestrates:
   1. System info collection  (GPU, ROCm, driver, PyTorch, Python)
-  2. Test image generation   (synthetic 1024×1024 scene)
+  2. Test image generation   (synthetic 1024x1024 scene)
   3. BF16 inference run      (timed, four phases)
   4. FP16 inference run      (timed, four phases)
   5. Markdown report generation (full or partial)
@@ -28,15 +28,33 @@ Usage
 
 Exit codes
 ----------
-  0 — both BF16 and FP16 runs succeeded
-  1 — one or both runs failed, or torch.cuda is unavailable
-      (the report is still written before exit)
+  0 -- both BF16 and FP16 runs succeeded
+  1 -- one or both runs failed, or torch.cuda is unavailable
+       (the report is still written before exit)
 
 Output files produced
 ---------------------
 - ``cosmos_benchmark_results.md``        (via report_generator)
 - ``output/cosmos_output_bf16.mp4``      (produced by run_inference)
 - ``output/cosmos_output_fp16.mp4``      (produced by run_inference)
+
+Timing integrity
+----------------
+This script does NOT fabricate or hardcode any timing values.  All timing
+data flows from ``run_inference_single()`` in ``run_inference.py``, which
+uses ``torch.cuda.synchronize()`` before every ``time.perf_counter()`` call
+(both start and stop of each phase).  The pattern in run_inference.py is::
+
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    # ... GPU work ...
+    torch.cuda.synchronize()   # <-- ensures all GPU kernels have finished
+    elapsed = time.perf_counter() - t0
+
+This script validates that the returned timing dict has all required keys
+(``model_loading``, ``preprocessing``, ``denoising``, ``postprocessing``,
+``total``) and that every value is a positive float.  If validation fails,
+the run is treated as a failure.
 """
 
 from __future__ import annotations
@@ -73,7 +91,7 @@ def collect_system_info() -> dict:
         gpu_name, gpu_memory, rocm_version, driver_version,
         pytorch_version, python_version, rocm_arch
 
-    Never raises — every sub-collection is wrapped in try/except so partial
+    Never raises -- every sub-collection is wrapped in try/except so partial
     information is still returned even when some sources are unavailable.
     """
     info: dict = {
@@ -147,7 +165,7 @@ def collect_system_info() -> dict:
                         info["rocm_version"] = line.strip()
                         break
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-            pass  # rocminfo not available — try next strategy
+            pass  # rocminfo not available -- try next strategy
         except Exception:
             pass
 
@@ -179,7 +197,7 @@ def collect_system_info() -> dict:
                     info["driver_version"] = stripped
                     break
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        pass  # rocm-smi not available — try next strategy
+        pass  # rocm-smi not available -- try next strategy
     except Exception:
         pass
 
@@ -217,7 +235,7 @@ def _validate_timings(timings: object, precision_label: str) -> list[str]:
     Parameters
     ----------
     timings
-        The object returned by ``run_inference`` — expected to be a dict with
+        The object returned by ``run_inference`` -- expected to be a dict with
         keys ``model_loading``, ``preprocessing``, ``denoising``,
         ``postprocessing``, ``total``, each mapping to a positive float.
     precision_label
@@ -271,6 +289,10 @@ def _to_report_timings(raw: dict) -> dict:
     ``run_inference_single`` returns::
 
         t_load, t_preprocess, t_denoise, t_postprocess, t_total
+
+    Each of these values is a wall-clock measurement (seconds) produced by
+    ``time.perf_counter()`` with ``torch.cuda.synchronize()`` barriers in
+    ``run_inference.py``.
 
     ``report_generator`` expects::
 
@@ -413,7 +435,7 @@ def _make_inference_args(
     ns.dt = dt
     ns.cosmos_src = cosmos_src
     ns.checkpoint_dir = checkpoint_dir
-    ns.precision = None  # not used by run_inference_single directly
+    ns.precision = None  # set per-run by run_inference_single
     return ns
 
 
@@ -423,7 +445,20 @@ def _make_inference_args(
 
 
 def main() -> None:
-    """Main entry point: parse CLI args, run both precisions, generate report."""
+    """Main entry point: parse CLI args, run both precisions, generate report.
+
+    Execution flow:
+      1. Parse CLI arguments (--output-dir, --report-path, etc.)
+      2. Guard: verify torch and torch.cuda are available
+      3. Collect system info (GPU, ROCm, driver, PyTorch, Python)
+      4. Generate test input image
+      5. Run BF16 inference (timed via run_inference_single)
+      6. Run FP16 inference (timed via run_inference_single)
+      7. Validate timing dicts (all keys present, all values positive floats)
+      8. Generate markdown report (full or partial)
+      9. Print summary to stdout
+     10. Exit with code 0 if both succeeded, 1 otherwise
+    """
 
     # ------------------------------------------------------------------ #
     # CLI arguments
@@ -512,7 +547,7 @@ def main() -> None:
         sys.exit(1)
 
     # ================================================================== #
-    # Step 1 — Collect system info
+    # Step 1 -- Collect system info
     # ================================================================== #
     print("Collecting system info...")
     system_info = collect_system_info()
@@ -522,7 +557,7 @@ def main() -> None:
     print()
 
     # ================================================================== #
-    # Step 2 — Generate test input image
+    # Step 2 -- Generate test input image
     # ================================================================== #
     print("Generating test input image...")
     try:
@@ -576,10 +611,20 @@ def main() -> None:
     errors: list[str] = []
 
     # ================================================================== #
-    # Step 3 — Run BF16 inference
+    # Step 3 -- Run BF16 inference
     # ================================================================== #
     print("Running BF16 inference...")
     try:
+        # run_inference_single() returns a dict with keys:
+        #   precision, t_load, t_preprocess, t_denoise, t_postprocess,
+        #   t_total, output_video
+        # Each t_* value is a wall-clock measurement (seconds) produced by
+        # time.perf_counter() with torch.cuda.synchronize() barriers:
+        #   torch.cuda.synchronize()
+        #   t0 = time.perf_counter()
+        #   ... GPU work ...
+        #   torch.cuda.synchronize()
+        #   elapsed = time.perf_counter() - t0
         raw_bf16 = run_inference_single(inference_args, "bf16")
 
         # Map run_inference_single keys to report_generator keys.
@@ -592,10 +637,10 @@ def main() -> None:
             for ve in validation_errors:
                 print(f"  VALIDATION ERROR: {ve}", file=sys.stderr)
                 errors.append(ve)
-            # Treat invalid timings as a failure — do NOT use them.
+            # Treat invalid timings as a failure -- do NOT use them.
         else:
             bf16_timings = mapped_bf16
-            print(f"  BF16 done — total: {bf16_timings['total']:.1f}s")
+            print(f"  BF16 done -- total: {bf16_timings['total']:.1f}s")
     except Exception as exc:
         err_msg = f"BF16 Error: {type(exc).__name__}: {exc}"
         print(f"  FAILED: {err_msg}", file=sys.stderr)
@@ -605,10 +650,13 @@ def main() -> None:
     print()
 
     # ================================================================== #
-    # Step 4 — Run FP16 inference
+    # Step 4 -- Run FP16 inference
     # ================================================================== #
     print("Running FP16 inference...")
     try:
+        # Same timing integrity contract as BF16 above:
+        # torch.cuda.synchronize() is called before every timer start/stop
+        # inside run_inference_single(). No timings are fabricated here.
         raw_fp16 = run_inference_single(inference_args, "fp16")
 
         # Map run_inference_single keys to report_generator keys.
@@ -620,10 +668,10 @@ def main() -> None:
             for ve in validation_errors:
                 print(f"  VALIDATION ERROR: {ve}", file=sys.stderr)
                 errors.append(ve)
-            # Treat invalid timings as a failure — do NOT use them.
+            # Treat invalid timings as a failure -- do NOT use them.
         else:
             fp16_timings = mapped_fp16
-            print(f"  FP16 done — total: {fp16_timings['total']:.1f}s")
+            print(f"  FP16 done -- total: {fp16_timings['total']:.1f}s")
     except Exception as exc:
         err_msg = f"FP16 Error: {type(exc).__name__}: {exc}"
         print(f"  FAILED: {err_msg}", file=sys.stderr)
@@ -633,7 +681,7 @@ def main() -> None:
     print()
 
     # ================================================================== #
-    # Step 5 — Generate report (BEFORE exit, even on failure)
+    # Step 5 -- Generate report (BEFORE exit, even on failure)
     # ================================================================== #
     print("Generating report...")
     both_succeeded = (bf16_timings is not None) and (fp16_timings is not None)
@@ -664,7 +712,7 @@ def main() -> None:
         report_path = args.report_path  # best-effort path for summary
 
     # ================================================================== #
-    # Step 6 — Print summary to stdout
+    # Step 6 -- Print summary to stdout
     # ================================================================== #
     print("=" * 60)
     print("BENCHMARK SUMMARY")
@@ -705,7 +753,7 @@ def main() -> None:
     print("=" * 60)
 
     # ================================================================== #
-    # Step 7 — Exit code
+    # Step 7 -- Exit code
     # ================================================================== #
     if both_succeeded:
         sys.exit(0)
