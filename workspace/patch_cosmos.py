@@ -9,6 +9,12 @@ replace NVIDIA-specific CUDA idioms with portable torch.device abstractions, and
 record every change in a PatchLogger.  Idempotency is guaranteed by the sentinel
 comment ``# PATCHED-ROCM`` — any line that already carries the sentinel is skipped.
 
+Patch categories applied (in order per file):
+  1. Device string replacement   — apply_device_patches
+  2. Import redirection          — apply_import_redirection_patches
+  3. Flash Attention fallback    — apply_flash_attention_patches
+  4. NCCL / distributed init     — apply_distributed_patches
+
 Run:
     python patch_cosmos.py            # dry-run: prints what would change
     python patch_cosmos.py --apply    # writes changes back to disk
@@ -47,22 +53,58 @@ class PatchRecord:
 
 
 class PatchLogger:
-    """Collect PatchRecord entries and print a human-readable summary."""
+    """Collect PatchRecord entries and print a human-readable summary.
+
+    Each record is tagged with an optional *category* string so that the
+    summary can break down counts by patch category (device, import-redirect,
+    flash_attn, distributed, …).
+    """
 
     def __init__(self) -> None:
         self._records: List[PatchRecord] = []
 
-    def record(self, filepath: str, line_number: int, description: str) -> None:
+    def record(
+        self,
+        filepath: str,
+        line_number: int,
+        description: str,
+        category: str = "general",
+    ) -> None:
         self._records.append(PatchRecord(filepath, line_number, description))
-        log.info("  [PATCH] %s:%d — %s", filepath, line_number, description)
+        log.info("  [PATCH][%s] %s:%d — %s", category, filepath, line_number, description)
 
     def summary(self) -> None:
         if not self._records:
             print("\n✓ No patches needed — already applied.")
             return
+
+        # Count by category prefix embedded in description or via the category
+        # tag.  For backwards compatibility we derive the category from known
+        # description keywords.
+        category_counts: dict = {}
+        for r in self._records:
+            desc_lower = r.description.lower()
+            if "device" in desc_lower or ".cuda()" in desc_lower or "import torch" in desc_lower:
+                cat = "device"
+            elif "import-redirect" in desc_lower or "shim" in desc_lower or "te / apex" in desc_lower:
+                cat = "import-redirect"
+            elif "flash_attn" in desc_lower or "flash attn" in desc_lower:
+                cat = "flash_attn"
+            elif "nccl" in desc_lower or "backend fallback" in desc_lower or "distributed" in desc_lower:
+                cat = "distributed"
+            else:
+                cat = "other"
+            category_counts[cat] = category_counts.get(cat, 0) + 1
+
         print(f"\n{'='*70}")
         print(f"  Patch summary: {len(self._records)} change(s) applied")
         print(f"{'='*70}")
+        # Per-category counts
+        _CAT_ORDER = ["device", "import-redirect", "flash_attn", "distributed", "other"]
+        for cat in _CAT_ORDER:
+            if cat in category_counts:
+                print(f"    [{cat}]  {category_counts[cat]} change(s)")
+        print(f"  {'─'*66}")
         for r in self._records:
             print(f"  {r.filepath}:{r.line_number}  {r.description}")
         print(f"{'='*70}\n")
@@ -635,6 +677,189 @@ def apply_flash_attention_patches(
 
 
 # ---------------------------------------------------------------------------
+# Patch Category 4 — NCCL / distributed init backend fallback
+# ---------------------------------------------------------------------------
+
+# Sentinel specific to the distributed / NCCL patch category.
+_NCCL_SENTINEL = "# PATCHED-ROCM: backend fallback for non-NCCL systems"
+
+# ---------------------------------------------------------------------------
+# Regex patterns that identify init_process_group calls with a hardcoded
+# 'nccl' backend.  We cover:
+#
+#   a) Keyword argument with single quotes:
+#        [dist.|torch.distributed.]init_process_group(backend='nccl'
+#   b) Keyword argument with double quotes:
+#        [dist.|torch.distributed.]init_process_group(backend="nccl"
+#   c) Positional first argument (single quotes only — double-quote variant
+#      handled by the same pattern group):
+#        [dist.|torch.distributed.]init_process_group('nccl'
+#        [dist.|torch.distributed.]init_process_group("nccl"
+#
+# Each pattern captures:
+#   Group "prefix"  — everything before the nccl token (including the quote)
+#   Group "q"       — the quote character (' or ")
+#
+# The replacement appends  ` if torch.cuda.is_available() else 'gloo'`
+# (using the same quote char) directly after the matched 'nccl'/"nccl" token,
+# while leaving the rest of the argument list unchanged.
+# ---------------------------------------------------------------------------
+
+_NCCL_PATTERNS: List[Tuple[re.Pattern, str]] = [  # type: ignore[type-arg]
+    # -----------------------------------------------------------------------
+    # Keyword: backend='nccl'  /  backend="nccl"
+    # -----------------------------------------------------------------------
+    (
+        re.compile(
+            r"(?P<prefix>(?:dist\.|torch\.distributed\.)?init_process_group\s*\("
+            r"(?:[^)]*?,\s*)?backend\s*=\s*)"
+            r"(?P<q>['\"])nccl(?P=q)"
+        ),
+        "backend='nccl' (keyword) → backend='nccl' if torch.cuda.is_available() else 'gloo'",
+    ),
+    # -----------------------------------------------------------------------
+    # Positional first argument: init_process_group('nccl'  /  ("nccl"
+    # -----------------------------------------------------------------------
+    (
+        re.compile(
+            r"(?P<prefix>(?:dist\.|torch\.distributed\.)?init_process_group\s*\()"
+            r"(?P<q>['\"])nccl(?P=q)"
+        ),
+        "init_process_group('nccl') (positional) → with gloo fallback",
+    ),
+]
+
+
+def _ensure_import_torch(content: str, filepath: str, patch_logger: PatchLogger) -> str:
+    """Prepend ``import torch`` if *content* references ``torch.`` but has no import."""
+    has_import = bool(re.search(r"^\s*import torch\b", content, re.MULTILINE))
+    if has_import:
+        return content
+    # Only prepend if torch is actually referenced in the (already-modified) content.
+    if "torch." not in content:
+        return content
+    prepend = f"import torch  {SENTINEL}: added for torch.cuda.is_available() call\n"
+    patch_logger.record(
+        filepath,
+        1,
+        "Prepended 'import torch' (required for torch.cuda.is_available() in NCCL fallback)",
+        category="distributed",
+    )
+    return prepend + content
+
+
+def apply_distributed_patches(
+    filepath: str,
+    content: str,
+    patch_logger: PatchLogger,
+) -> str:
+    """Replace hardcoded ``'nccl'`` backend in ``init_process_group`` calls
+    with a runtime fallback to ``'gloo'`` when CUDA is unavailable.
+
+    Transformations
+    ---------------
+    For every matching line (not already bearing ``_NCCL_SENTINEL``):
+
+    * ``init_process_group(backend='nccl'``
+      → ``init_process_group(backend='nccl' if torch.cuda.is_available() else 'gloo'``
+
+    * ``init_process_group(backend="nccl"``  (double-quote variant — same result)
+
+    * ``init_process_group('nccl'``  (positional first-arg variant)
+      → ``init_process_group('nccl' if torch.cuda.is_available() else 'gloo'``
+
+    Prefixes ``dist.`` and ``torch.distributed.`` are also matched.
+
+    Each changed line receives the trailing sentinel comment
+    ``# PATCHED-ROCM: backend fallback for non-NCCL systems``.
+
+    Idempotency
+    -----------
+    Lines already containing ``_NCCL_SENTINEL`` are left untouched.
+    The function is safe to run repeatedly on the same content.
+
+    Import guard
+    ------------
+    If any replacement introduces a ``torch.cuda.is_available()`` call and
+    ``import torch`` is not yet present, it is prepended to the file.
+
+    Parameters
+    ----------
+    filepath:
+        Source path used only for logging; the file is not read here.
+    content:
+        Full text of the Python source file.
+    patch_logger:
+        Accumulates ``PatchRecord`` entries for every change made.
+
+    Returns
+    -------
+    str
+        Patched content (or the original *content* if nothing changed).
+    """
+    lines = content.splitlines(keepends=True)
+    output_lines: List[str] = []
+    any_changed = False
+
+    for lineno_0based, raw_line in enumerate(lines):
+        lineno = lineno_0based + 1  # 1-based for human-readable logging
+
+        # ── Idempotency guard ────────────────────────────────────────────────
+        if _NCCL_SENTINEL in raw_line:
+            output_lines.append(raw_line)
+            continue
+
+        # ── Try each pattern in turn; stop at first match ────────────────────
+        new_line = raw_line
+        matched = False
+        for pattern, desc_template in _NCCL_PATTERNS:
+            m = pattern.search(new_line)
+            if not m:
+                continue
+
+            q = m.group("q")  # the quote character used in the original source
+            prefix = m.group("prefix")
+
+            # Build the replacement:
+            #   <prefix><q>nccl<q> if torch.cuda.is_available() else <q>gloo<q>
+            # We replace only the matched span so the rest of the line (closing
+            # paren, other kwargs, trailing comments, …) is preserved verbatim.
+            fallback_expr = (
+                f"{prefix}{q}nccl{q}"
+                f" if torch.cuda.is_available() else {q}gloo{q}"
+            )
+            new_line = new_line[: m.start()] + fallback_expr + new_line[m.end() :]
+
+            # Append the sentinel, preserving any existing trailing newline.
+            stripped_of_newline = new_line.rstrip("\n\r")
+            trailing = new_line[len(stripped_of_newline):]  # '\n' or '\r\n' or ''
+            new_line = f"{stripped_of_newline}  {_NCCL_SENTINEL}{trailing}"
+
+            patch_logger.record(
+                filepath,
+                lineno,
+                f"init_process_group: {desc_template}",
+                category="distributed",
+            )
+            matched = True
+            break  # one change per line is sufficient
+
+        output_lines.append(new_line)
+        if matched:
+            any_changed = True
+
+    if not any_changed:
+        return content
+
+    new_content = "".join(output_lines)
+
+    # ── Ensure `import torch` is present for torch.cuda.is_available() ──────
+    new_content = _ensure_import_torch(new_content, filepath, patch_logger)
+
+    return new_content
+
+
+# ---------------------------------------------------------------------------
 # Per-file orchestration
 # ---------------------------------------------------------------------------
 
@@ -656,13 +881,16 @@ def patch_file(
 
     content = original
 
-    # Apply patch categories in sequence.
-    # Categories 3 & 4 are still stubs that return None; the ``or content``
-    # guard ensures we always have a valid string regardless.
+    # Apply all four patch categories in sequence.
+    # Each function returns the (possibly modified) content string.
+    # Category 1 — device string replacement
     content = apply_device_patches(filepath, content, patch_logger) or content
+    # Category 2 — import redirection (TE / Apex / Megatron shims)
     content = apply_import_redirection_patches(filepath, content, patch_logger) or content
-    content = apply_kernel_patches(filepath, content, patch_logger) or content
+    # Category 3 — Flash Attention try/except fallback
     content = apply_flash_attention_patches(filepath, content, patch_logger) or content
+    # Category 4 — NCCL / distributed init backend fallback
+    content = apply_distributed_patches(filepath, content, patch_logger) or content
 
     if content == original:
         log.debug("No changes: %s", filepath)
@@ -757,6 +985,10 @@ def main() -> None:
 
     mode = "APPLY" if args.apply else "DRY-RUN"
     log.info("patch_cosmos.py  —  mode=%s  cosmos_root=%s", mode, args.cosmos_root)
+    log.info(
+        "  Patch categories: "
+        "(1) device  (2) import-redirect  (3) flash_attn  (4) distributed/NCCL"
+    )
     if not args.apply:
         log.info(
             "  (Pass --apply to write changes.  "
