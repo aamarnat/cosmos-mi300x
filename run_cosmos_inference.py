@@ -142,36 +142,29 @@ def inject_cosmos_shims():
                 sys.modules[path] = shim
 
 
-if __name__ == '__main__':
-    # --- Parse CLI arguments early ---
-    args = parse_args()
+def run_precision_benchmark(args, precision_label, dtype, device, timings):
+    """Run the full model_loading → preprocessing → denoising → postprocessing
+    pipeline for a single precision, recording each phase into *timings* under
+    keys like ``'{precision_label}/model_loading'``.
 
-    # --- Logging setup ---
-    setup_logging()
-
-    # --- Shim injection: must happen BEFORE any cosmos-related import ---
-    inject_cosmos_shims()
-
-    # --- Initialize timings dict ---
-    timings = {}
-
-    # --- System information ---
-    sys_info = get_system_info(args)
-    logging.info('System info: %s', json.dumps(sys_info, indent=2))
+    Returns the ``use_synthetic`` flag so the caller can report it.
+    """
+    prefix = precision_label  # e.g. 'fp16' or 'bf16'
+    logging.info(f'--- Starting benchmark pass: {prefix} ({dtype}) ---')
 
     # SECTION: model_loading
-    with Timer('model_loading', timings):
-        dtype = torch.float16 if args.precision == 'fp16' else torch.bfloat16
-        device = torch.device('cuda:0')
+    with Timer(f'{prefix}/model_loading', timings):
         model = None
         vae = None
         use_synthetic = False
         try:
             from cosmos1.models.diffusion import CosmosDiffusionModel
-            model = CosmosDiffusionModel.from_pretrained(args.model_path, torch_dtype=dtype)
+            model = CosmosDiffusionModel.from_pretrained(
+                args.model_path, torch_dtype=dtype)
             model = model.to(device).eval()
             from cosmos1.models.autoencoder import CosmosVAE
-            vae = CosmosVAE.from_pretrained(args.model_path, torch_dtype=dtype)
+            vae = CosmosVAE.from_pretrained(
+                args.model_path, torch_dtype=dtype)
             vae = vae.to(device).eval()
             logging.info('Cosmos model loaded successfully')
         except (ImportError, FileNotFoundError, OSError, Exception) as e:
@@ -180,7 +173,7 @@ if __name__ == '__main__':
             use_synthetic = True
 
     # SECTION: preprocessing
-    with Timer('preprocessing', timings):
+    with Timer(f'{prefix}/preprocessing', timings):
         from PIL import Image
         import torchvision.transforms as T
         img = Image.open(args.input_image).convert('RGB')
@@ -193,7 +186,9 @@ if __name__ == '__main__':
         logging.info(f'Input tensor shape: {input_tensor.shape}, dtype: {input_tensor.dtype}')
 
     # SECTION: denoising
-    with Timer('denoising', timings):
+    output_latents = None
+    output_tensor = None
+    with Timer(f'{prefix}/denoising', timings):
         num_frames = args.num_frames
         if not use_synthetic and model is not None:
             # Real model inference path
@@ -221,7 +216,12 @@ if __name__ == '__main__':
             logging.info(f'Synthetic output tensor shape: {output_tensor.shape}')
 
     # SECTION: postprocessing
-    with Timer('postprocessing', timings):
+    # Determine output video path — include precision label to avoid
+    # overwriting across passes.
+    base, ext = os.path.splitext(args.output_video)
+    output_video_path = f'{base}_{prefix}{ext}'
+
+    with Timer(f'{prefix}/postprocessing', timings):
         import imageio
         import numpy as np
 
@@ -242,13 +242,55 @@ if __name__ == '__main__':
         video_np = video.cpu().numpy()
 
         fps = args.num_frames / (args.num_frames * args.dt)
-        logging.info(f'Saving MP4 at {fps:.1f} FPS to {args.output_video}')
-        writer = imageio.get_writer(args.output_video, fps=fps, codec='libx264',
+        logging.info(f'Saving MP4 at {fps:.1f} FPS to {output_video_path}')
+        writer = imageio.get_writer(output_video_path, fps=fps, codec='libx264',
                                      output_params=['-pix_fmt', 'yuv420p'])
         for i in range(video_np.shape[0]):
             writer.append_data(video_np[i])
         writer.close()
-        logging.info(f'Saved {video_np.shape[0]} frames to {args.output_video}')
+        logging.info(f'Saved {video_np.shape[0]} frames to {output_video_path}')
+
+    # Free GPU memory before next precision pass
+    del model, vae, input_tensor, output_tensor, output_latents
+    torch.cuda.empty_cache()
+
+    return use_synthetic, output_video_path
+
+
+if __name__ == '__main__':
+    # --- Parse CLI arguments early ---
+    args = parse_args()
+
+    # --- Logging setup ---
+    setup_logging()
+
+    # --- Shim injection: must happen BEFORE any cosmos-related import ---
+    inject_cosmos_shims()
+
+    # --- Initialize timings dict ---
+    timings = {}
+
+    # --- System information ---
+    sys_info = get_system_info(args)
+    logging.info('System info: %s', json.dumps(sys_info, indent=2))
+
+    device = torch.device('cuda:0')
+
+    # --- Run both FP16 and BF16 benchmarks (team rule: dual precision) ---
+    precisions = [
+        ('fp16', torch.float16),
+        ('bf16', torch.bfloat16),
+    ]
+
+    results = {}  # precision_label -> {use_synthetic, output_video}
+    for precision_label, dtype in precisions:
+        use_synthetic, output_video_path = run_precision_benchmark(
+            args, precision_label, dtype, device, timings,
+        )
+        results[precision_label] = {
+            'use_synthetic': use_synthetic,
+            'output_video': output_video_path,
+        }
 
     # --- Final timing report ---
     sys_info = get_system_info(args)
@@ -261,5 +303,6 @@ if __name__ == '__main__':
     total_gpu = sum(t["gpu_ms"] for t in timings.values())
     print(f'Total wall time: {total_wall:.3f}s')
     print(f'Total GPU time: {total_gpu:.1f}ms')
-    print(f'Output video: {args.output_video}')
-    print(f'Synthetic mode: {use_synthetic}')
+    for plabel, res in results.items():
+        print(f'[{plabel}] Output video: {res["output_video"]}')
+        print(f'[{plabel}] Synthetic mode: {res["use_synthetic"]}')
