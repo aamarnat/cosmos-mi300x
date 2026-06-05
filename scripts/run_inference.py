@@ -3,6 +3,9 @@ scripts/run_inference.py
 ========================
 Timed Cosmos 1.0 Image2World inference pipeline.
 
+Benchmarks BOTH BF16 and FP16 precisions by default in a single run.
+Use ``--precision bf16`` or ``--precision fp16`` to benchmark only one.
+
 Runs four explicitly timed phases per precision:
   1. Model Loading    (t_load)
   2. Preprocessing    (t_preprocess)
@@ -15,9 +18,6 @@ Each phase is wrapped in:
     # ... work ...
     torch.cuda.synchronize()
     elapsed = time.perf_counter() - t0
-
-By default, both BF16 and FP16 are benchmarked in a single run.  Use
-``--precision bf16`` or ``--precision fp16`` to benchmark only one.
 
 Usage
 -----
@@ -37,8 +37,8 @@ Usage
 
 Output
 ------
-Prints a JSON list of timing dicts (one per precision) to stdout on success,
-plus a cosmos_benchmark_results.md with system info and timings.
+Prints one JSON dict per precision to stdout on success, plus writes
+cosmos_benchmark_results.md with system info and timings to the output dir.
 """
 
 from __future__ import annotations
@@ -54,12 +54,21 @@ import types
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Flag to track whether shims have already been installed (idempotent guard)
+# ---------------------------------------------------------------------------
+_SHIMS_INSTALLED = False
+
+
+# ---------------------------------------------------------------------------
+# Helper: get_precision_dtype
 # ---------------------------------------------------------------------------
 
 
 def get_precision_dtype(precision_str: str):
-    """Map 'bf16' -> torch.bfloat16, 'fp16' -> torch.float16."""
+    """Map 'bf16' -> torch.bfloat16, 'fp16' -> torch.float16.
+
+    Raises ValueError for any other input.
+    """
     import torch
 
     mapping = {
@@ -73,81 +82,31 @@ def get_precision_dtype(precision_str: str):
     return mapping[precision_str]
 
 
-def get_system_info() -> dict:
-    """Collect GPU, driver, ROCm, and PyTorch version information."""
-    info: dict = {}
-
-    # PyTorch version
-    try:
-        import torch
-
-        info["pytorch_version"] = torch.__version__
-        info["cuda_available"] = torch.cuda.is_available()
-        if torch.cuda.is_available():
-            info["gpu_name"] = torch.cuda.get_device_name(0)
-            info["gpu_count"] = torch.cuda.device_count()
-            mem = torch.cuda.get_device_properties(0).total_mem
-            info["gpu_memory_gb"] = round(mem / (1024**3), 1)
-            info["cuda_version"] = getattr(torch.version, "cuda", None) or "N/A"
-            info["hip_version"] = getattr(torch.version, "hip", None) or "N/A"
-    except Exception as exc:
-        info["pytorch_error"] = str(exc)
-
-    # ROCm version via rocm-smi
-    try:
-        result = subprocess.run(
-            ["rocm-smi", "--showdriverversion"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if result.returncode == 0:
-            info["rocm_smi_output"] = result.stdout.strip()[:500]
-    except Exception:
-        info["rocm_smi_output"] = "N/A"
-
-    # AMD GPU driver version
-    try:
-        result = subprocess.run(
-            ["cat", "/sys/module/amdgpu/version"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode == 0:
-            info["amdgpu_driver_version"] = result.stdout.strip()
-    except Exception:
-        pass
-
-    # NVIDIA driver version
-    try:
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if result.returncode == 0:
-            info["nvidia_driver_version"] = result.stdout.strip()
-    except Exception:
-        pass
-
-    return info
+# ---------------------------------------------------------------------------
+# Helper: install_shims
+# ---------------------------------------------------------------------------
 
 
 def install_shims(cosmos_src_path: str) -> None:
-    """
-    Install apex, flash_attn, and transformer_engine replacement shims into
-    sys.modules so that Cosmos imports resolve without the real packages.
+    """Install apex, flash_attn, and transformer_engine replacement shims.
 
     MUST be called BEFORE any Cosmos modules are imported.
+
+    1. Uses sys.path.insert(0, cosmos_src_path) to add Cosmos source to sys.path
+    2. Imports and installs apex, flash_attn, and te_replacement shims from the
+       patches (shims) package
+    3. Is idempotent — safe to call multiple times
 
     Parameters
     ----------
     cosmos_src_path : str
-        Filesystem path to the Cosmos source checkout.  Added to sys.path so
-        that ``cosmos_predict1`` (and siblings) are importable.
+        Filesystem path to the Cosmos source checkout.
     """
+    global _SHIMS_INSTALLED
+    if _SHIMS_INSTALLED:
+        print("[shims] Already installed — skipping.")
+        return
+
     # ------------------------------------------------------------------ #
     # 1. Make the patches/ directory importable (lives next to scripts/).
     # ------------------------------------------------------------------ #
@@ -225,6 +184,8 @@ def install_shims(cosmos_src_path: str) -> None:
 
         print("[shims] Real flash_attn found; no shim needed.")
     except ImportError:
+        import torch.nn as nn
+
         try:
             from patches.replace_flash_attn import (  # type: ignore
                 FlashCrossAttention,
@@ -247,10 +208,36 @@ def install_shims(cosmos_src_path: str) -> None:
                 return out.transpose(1, 2)
 
             class FlashSelfAttention(nn.Module):  # type: ignore[no-redef]
-                pass
+                def __init__(self, causal=False, softmax_scale=None, attention_dropout=0.0, **kw):
+                    super().__init__()
+                    self.causal = causal
+                    self.softmax_scale = softmax_scale
+                    self.dropout_p = attention_dropout
+
+                def forward(self, qkv=None, q=None, k=None, v=None, **kw):
+                    if qkv is not None:
+                        q, k, v = qkv.unbind(dim=2)
+                    return flash_attn_func(
+                        q, k, v,
+                        dropout_p=self.dropout_p if self.training else 0.0,
+                        softmax_scale=self.softmax_scale,
+                        causal=self.causal,
+                    )
 
             class FlashCrossAttention(nn.Module):  # type: ignore[no-redef]
-                pass
+                def __init__(self, causal=False, softmax_scale=None, attention_dropout=0.0, **kw):
+                    super().__init__()
+                    self.causal = causal
+                    self.softmax_scale = softmax_scale
+                    self.dropout_p = attention_dropout
+
+                def forward(self, q, k, v, **kw):
+                    return flash_attn_func(
+                        q, k, v,
+                        dropout_p=self.dropout_p if self.training else 0.0,
+                        softmax_scale=self.softmax_scale,
+                        causal=self.causal,
+                    )
 
         # Build fake flash_attn package hierarchy.
         fa_mod = sys.modules.get("flash_attn") or types.ModuleType("flash_attn")
@@ -286,6 +273,8 @@ def install_shims(cosmos_src_path: str) -> None:
 
         print("[shims] Real transformer_engine found; no shim needed.")
     except ImportError:
+        import torch.nn as nn_te
+
         try:
             from patches.te_replacement import (  # type: ignore
                 DelayedScaling,
@@ -296,31 +285,29 @@ def install_shims(cosmos_src_path: str) -> None:
                 get_fp8_recipe,
             )
         except ImportError:
-            import torch.nn as nn_
-
-            class Linear(nn_.Linear):  # type: ignore[no-redef]
+            class Linear(nn_te.Linear):  # type: ignore[no-redef]
                 def __init__(self, in_features, out_features, bias=True, **kw):
                     super().__init__(in_features, out_features, bias=bias)
 
-            class LayerNormLinear(nn_.Module):  # type: ignore[no-redef]
+            class LayerNormLinear(nn_te.Module):  # type: ignore[no-redef]
                 def __init__(self, in_features, out_features, bias=True, **kw):
                     super().__init__()
-                    self.layer_norm = nn_.LayerNorm(in_features)
-                    self.linear = nn_.Linear(in_features, out_features, bias=bias)
+                    self.layer_norm = nn_te.LayerNorm(in_features)
+                    self.linear = nn_te.Linear(in_features, out_features, bias=bias)
 
                 def forward(self, x):
                     return self.linear(self.layer_norm(x))
 
-            class LayerNormMLP(nn_.Module):  # type: ignore[no-redef]
+            class LayerNormMLP(nn_te.Module):  # type: ignore[no-redef]
                 def __init__(self, hidden_size, ffn_hidden_size, bias=True, **kw):
                     super().__init__()
-                    self.layer_norm = nn_.LayerNorm(hidden_size)
-                    self.fc1 = nn_.Linear(hidden_size, ffn_hidden_size, bias=bias)
-                    self.fc2 = nn_.Linear(ffn_hidden_size, hidden_size, bias=bias)
-                    self.act = nn_.functional.gelu
+                    self.layer_norm = nn_te.LayerNorm(hidden_size)
+                    self.fc1 = nn_te.Linear(hidden_size, ffn_hidden_size, bias=bias)
+                    self.fc2 = nn_te.Linear(ffn_hidden_size, hidden_size, bias=bias)
 
                 def forward(self, x):
-                    return self.fc2(self.act(self.fc1(self.layer_norm(x))))
+                    import torch.nn.functional as F_te
+                    return self.fc2(F_te.gelu(self.fc1(self.layer_norm(x))))
 
             class fp8_autocast:  # type: ignore[no-redef]
                 def __init__(self, *a, **kw):
@@ -354,6 +341,153 @@ def install_shims(cosmos_src_path: str) -> None:
 
         print("[shims] transformer_engine shim installed.")
 
+    _SHIMS_INSTALLED = True
+
+
+# ---------------------------------------------------------------------------
+# Helper: collect_system_info
+# ---------------------------------------------------------------------------
+
+
+def collect_system_info() -> dict:
+    """Collect GPU, driver, ROCm, and PyTorch version information.
+
+    Returns a dict with keys: gpu, driver, rocm, pytorch.
+    """
+    info: dict = {
+        "gpu": "N/A",
+        "driver": "N/A",
+        "rocm": "N/A",
+        "pytorch": "N/A",
+    }
+
+    try:
+        import torch
+
+        info["pytorch"] = torch.__version__
+
+        if torch.cuda.is_available():
+            info["gpu"] = torch.cuda.get_device_name(0)
+
+            # ROCm version from torch.version.hip
+            hip_version = getattr(torch.version, "hip", None)
+            if hip_version:
+                info["rocm"] = hip_version
+            else:
+                info["rocm"] = "N/A"
+
+            # Driver version: try nvidia-smi first, then fall back to
+            # torch.cuda.get_device_properties
+            driver_found = False
+            try:
+                result = subprocess.run(
+                    [
+                        "nvidia-smi",
+                        "--query-gpu=driver_version",
+                        "--format=csv,noheader",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if result.returncode == 0 and result.stdout.strip():
+                    info["driver"] = result.stdout.strip().split("\n")[0]
+                    driver_found = True
+            except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+                pass
+
+            if not driver_found:
+                # Fall back to device properties and CUDA version info
+                props = torch.cuda.get_device_properties(0)
+                cuda_ver = getattr(torch.version, "cuda", None)
+                if cuda_ver:
+                    info["driver"] = f"CUDA {cuda_ver} (major={props.major}, minor={props.minor})"
+                elif hip_version:
+                    info["driver"] = f"ROCm {hip_version} (major={props.major}, minor={props.minor})"
+                else:
+                    info["driver"] = f"compute_capability={props.major}.{props.minor}"
+    except Exception as exc:
+        info["pytorch"] = f"error: {exc}"
+
+    return info
+
+
+# ---------------------------------------------------------------------------
+# Helper: generate_benchmark_report
+# ---------------------------------------------------------------------------
+
+
+def generate_benchmark_report(
+    results_list: list[dict],
+    system_info: dict,
+    output_dir: str,
+) -> str:
+    """Write cosmos_benchmark_results.md into output_dir.
+
+    The report contains system information and timing results for all
+    precisions benchmarked.
+
+    Parameters
+    ----------
+    results_list : list[dict]
+        List of result dicts from run_inference_single().
+    system_info : dict
+        System info dict from collect_system_info().
+    output_dir : str
+        Directory where the report will be written.
+
+    Returns
+    -------
+    str
+        Path to the generated markdown file.
+    """
+    md_path = os.path.join(output_dir, "cosmos_benchmark_results.md")
+
+    lines: list[str] = []
+    lines.append("# Cosmos Diffusion Benchmark Results")
+    lines.append("")
+    lines.append("## System Information")
+    lines.append("| Property | Value |")
+    lines.append("|----------|-------|")
+    lines.append(f"| GPU | {system_info.get('gpu', 'N/A')} |")
+    lines.append(f"| Driver | {system_info.get('driver', 'N/A')} |")
+    lines.append(f"| ROCm | {system_info.get('rocm', 'N/A')} |")
+    lines.append(f"| PyTorch | {system_info.get('pytorch', 'N/A')} |")
+    lines.append("")
+    lines.append("## Timing Results")
+
+    for result in results_list:
+        precision = result["precision"]
+        t_load = result["t_load"]
+        t_preprocess = result["t_preprocess"]
+        t_denoise = result["t_denoise"]
+        t_postprocess = result["t_postprocess"]
+        t_total = result["t_total"]
+        output_video = result["output_video"]
+
+        lines.append("")
+        lines.append(f"### {precision} Precision")
+        lines.append("| Phase | Time (s) |")
+        lines.append("|-------|----------|")
+        lines.append(f"| Model Loading | {t_load:.4f} |")
+        lines.append(f"| Preprocessing | {t_preprocess:.4f} |")
+        lines.append(f"| Denoising | {t_denoise:.4f} |")
+        lines.append(f"| Postprocessing | {t_postprocess:.4f} |")
+        lines.append(f"| **Total** | **{t_total:.4f}** |")
+        lines.append("")
+        lines.append(f"Output video: `{output_video}`")
+
+    lines.append("")
+
+    md_content = "\n".join(lines)
+
+    os.makedirs(output_dir, exist_ok=True)
+    with open(md_path, "w") as f:
+        f.write(md_content)
+
+    print(f"[report] Benchmark results written to: {md_path}")
+    return md_path
+
 
 # ---------------------------------------------------------------------------
 # Model loading helpers
@@ -361,8 +495,8 @@ def install_shims(cosmos_src_path: str) -> None:
 
 
 def _try_load_model_local(checkpoint_dir: str, precision_dtype, device: str):
-    """
-    Attempt to load the Cosmos model from a local checkpoint directory.
+    """Attempt to load the Cosmos model from a local checkpoint directory.
+
     Returns the loaded pipeline or raises on failure.
     """
     import torch  # noqa: F811
@@ -403,13 +537,13 @@ def _try_load_model_local(checkpoint_dir: str, precision_dtype, device: str):
 
 
 def _try_load_model_hub(precision_dtype, device: str):
-    """
-    Load the Cosmos model from HuggingFace Hub.
+    """Load the Cosmos model from HuggingFace Hub.
+
     Returns the loaded pipeline.
     """
     MODEL_ID = "nvidia/Cosmos-1.0-Diffusion-14B-Image2World"
 
-    # Strategy A: diffusers (most common path for public Cosmos checkpoints).
+    # Strategy A: diffusers.
     try:
         from diffusers import DiffusionPipeline  # type: ignore
 
@@ -445,8 +579,8 @@ def _try_load_model_hub(precision_dtype, device: str):
 
 
 def _load_model(args, precision_dtype, device: str):
-    """
-    Load the Cosmos Image2World model.
+    """Load the Cosmos Image2World model.
+
     Tries local checkpoint-dir first, falls back to HuggingFace Hub.
     Casts model to *precision_dtype* and moves to *device*.
     """
@@ -501,8 +635,7 @@ def _load_model(args, precision_dtype, device: str):
 
 
 def _preprocess_image(image_path: str, pipe, device: str, precision_dtype):
-    """
-    Load the input image, resize to model resolution, normalise to [-1, 1],
+    """Load the input image, resize to model resolution, normalise to [-1, 1],
     and encode through the VAE encoder to produce a conditioning latent.
 
     Returns
@@ -613,10 +746,9 @@ def _preprocess_image(image_path: str, pipe, device: str, precision_dtype):
 
 
 def _run_denoising(pipe, latent, args, precision_dtype, device: str):
-    """
-    Run the reverse diffusion process conditioned on the image latent.
+    """Run the reverse diffusion process conditioned on the image latent.
 
-    Uses 50 denoising steps inside ``torch.autocast('cuda', dtype=...)``.
+    Uses 50 denoising steps inside torch.autocast('cuda', dtype=...).
 
     Returns
     -------
@@ -752,14 +884,18 @@ def _postprocess_and_save(
     precision_dtype,
     device: str,
 ) -> str:
-    """
-    Decode the video latent through the VAE decoder, convert to uint8 RGB
-    frames, and save as MP4.
+    """Decode the video latent through the VAE decoder, convert to uint8 RGB
+    frames, and save as MP4 using imageio (with PyAV/ffmpeg fallback).
 
     Returns
     -------
     str
         Path to the saved MP4 file.
+
+    Raises
+    ------
+    RuntimeError
+        If the MP4 file was not written or is empty.
     """
     import numpy as np
     import torch  # noqa: F811
@@ -924,7 +1060,7 @@ def _postprocess_and_save(
         except Exception as exc:
             print(f"[postprocess] imageio.v2 write failed: {exc}")
 
-    # Last resort: save individual PNG frames.
+    # Last resort: save individual PNG frames (and set output_path to the dir).
     if not saved:
         print(
             "[postprocess] WARNING: No video encoder available. "
@@ -948,132 +1084,55 @@ def _postprocess_and_save(
         if size == 0:
             raise RuntimeError(f"Output MP4 is empty (0 bytes): {output_path}")
         print(f"[postprocess] Verified output ({size} bytes): {output_path}")
-    elif not os.path.isdir(output_path):
+    elif os.path.isdir(output_path):
+        # PNG fallback directory — check it's non-empty.
+        contents = os.listdir(output_path)
+        if not contents:
+            raise RuntimeError(
+                f"Output directory is empty: {output_path}"
+            )
+        print(
+            f"[postprocess] Verified output directory "
+            f"({len(contents)} files): {output_path}"
+        )
+    else:
         raise RuntimeError(f"Output was not created: {output_path}")
 
     return output_path
 
 
 # ---------------------------------------------------------------------------
-# Markdown report generation
+# run_inference_single — runs one precision
 # ---------------------------------------------------------------------------
 
 
-def _generate_benchmark_markdown(
-    all_results: list[dict],
-    system_info: dict,
-    output_dir: str,
-) -> str:
-    """
-    Generate a cosmos_benchmark_results.md file with system info and timing
-    results for all precisions benchmarked.
+def run_inference_single(args, precision_str: str) -> dict:
+    """Execute the full four-phase timed Cosmos inference pipeline for one
+    precision.
 
-    Returns the path to the generated markdown file.
-    """
-    md_path = os.path.join(output_dir, "cosmos_benchmark_results.md")
-
-    lines: list[str] = []
-    lines.append("# Cosmos 1.0 Image2World Benchmark Results")
-    lines.append("")
-    lines.append("## System Information")
-    lines.append("")
-    lines.append("| Property | Value |")
-    lines.append("|----------|-------|")
-    for key, value in sorted(system_info.items()):
-        lines.append(f"| {key} | {value} |")
-    lines.append("")
-
-    lines.append("## Timing Results")
-    lines.append("")
-
-    # Header row
-    prec_headers = " | ".join(r["precision"] for r in all_results)
-    lines.append(f"| Metric | {prec_headers} |")
-    sep = "|".join("--------" for _ in all_results)
-    lines.append(f"|--------|{sep}|")
-
-    metrics = ["t_load", "t_preprocess", "t_denoise", "t_postprocess", "t_total"]
-    metric_labels = {
-        "t_load": "Model Loading (s)",
-        "t_preprocess": "Preprocessing (s)",
-        "t_denoise": "Denoising (s)",
-        "t_postprocess": "Postprocessing (s)",
-        "t_total": "Total (s)",
-    }
-    for m in metrics:
-        label = metric_labels.get(m, m)
-        vals = " | ".join(f"{r[m]:.3f}" for r in all_results)
-        lines.append(f"| {label} | {vals} |")
-
-    lines.append("")
-
-    # Output video paths
-    lines.append("## Output Videos")
-    lines.append("")
-    for r in all_results:
-        lines.append(f"- **{r['precision']}**: `{r['output_video']}`")
-    lines.append("")
-
-    # Speedup comparison (when both precisions present)
-    if len(all_results) == 2:
-        lines.append("## Comparison")
-        lines.append("")
-        r0, r1 = all_results[0], all_results[1]
-        if r1["t_total"] > 0 and r0["t_total"] > 0:
-            ratio = r0["t_total"] / r1["t_total"]
-            faster = r1["precision"] if ratio > 1 else r0["precision"]
-            speedup = max(ratio, 1.0 / ratio) if ratio != 0 else 0
-            lines.append(
-                f"**{faster}** is {speedup:.2f}x faster overall "
-                f"({r0['precision']}: {r0['t_total']:.3f}s vs "
-                f"{r1['precision']}: {r1['t_total']:.3f}s)."
-            )
-        lines.append("")
-
-    lines.append("---")
-    lines.append("*Generated by run_inference.py*")
-    lines.append("")
-
-    md_content = "\n".join(lines)
-
-    os.makedirs(output_dir, exist_ok=True)
-    with open(md_path, "w") as f:
-        f.write(md_content)
-
-    print(f"[report] Benchmark results written to: {md_path}")
-    return md_path
-
-
-# ---------------------------------------------------------------------------
-# Core entry point — run_inference for a single precision
-# ---------------------------------------------------------------------------
-
-
-def run_inference(args) -> dict:
-    """
-    Execute the full four-phase timed Cosmos inference pipeline.
-
-    Shims are installed BEFORE any Cosmos imports. Each phase is individually
-    timed with ``torch.cuda.synchronize()`` barriers.
+    Shims are installed BEFORE any Cosmos imports (idempotent — skip if
+    already installed). Each phase is individually timed with
+    torch.cuda.synchronize() barriers.
 
     Parameters
     ----------
     args : argparse.Namespace
         Parsed CLI arguments.
+    precision_str : str
+        One of 'bf16' or 'fp16'.
 
     Returns
     -------
     dict
-        ``{"precision": str, "t_load": float, "t_preprocess": float,
-          "t_denoise": float, "t_postprocess": float, "t_total": float,
-          "output_video": str}``
+        {"precision": str, "t_load": float, "t_preprocess": float,
+         "t_denoise": float, "t_postprocess": float, "t_total": float,
+         "output_video": str}
     """
     import torch  # noqa: F811
 
     # CRITICAL: install shims BEFORE any Cosmos imports.
     install_shims(args.cosmos_src)
 
-    precision_str = args.precision
     precision_dtype = get_precision_dtype(precision_str)
     device = "cuda:0"
 
@@ -1103,7 +1162,7 @@ def run_inference(args) -> dict:
         traceback.print_exc()
         raise
 
-    print(f"[Phase 1/{precision_str}] Done. t_load = {t_load:.3f}s\n")
+    print(f"[Phase 1/{precision_str}] Done. t_load = {t_load:.4f}s\n")
 
     # ================================================================== #
     # Phase 2 — Preprocessing (t_preprocess)
@@ -1124,7 +1183,7 @@ def run_inference(args) -> dict:
         traceback.print_exc()
         raise
 
-    print(f"[Phase 2/{precision_str}] Done. t_preprocess = {t_preprocess:.3f}s\n")
+    print(f"[Phase 2/{precision_str}] Done. t_preprocess = {t_preprocess:.4f}s\n")
 
     # ================================================================== #
     # Phase 3 — Denoising / Generation (t_denoise)
@@ -1146,7 +1205,7 @@ def run_inference(args) -> dict:
         traceback.print_exc()
         raise
 
-    print(f"[Phase 3/{precision_str}] Done. t_denoise = {t_denoise:.3f}s\n")
+    print(f"[Phase 3/{precision_str}] Done. t_denoise = {t_denoise:.4f}s\n")
 
     # ================================================================== #
     # Phase 4 — Postprocessing (t_postprocess)
@@ -1167,7 +1226,7 @@ def run_inference(args) -> dict:
         traceback.print_exc()
         raise
 
-    print(f"[Phase 4/{precision_str}] Done. t_postprocess = {t_postprocess:.3f}s\n")
+    print(f"[Phase 4/{precision_str}] Done. t_postprocess = {t_postprocess:.4f}s\n")
 
     # ================================================================== #
     # Free GPU memory
@@ -1192,15 +1251,73 @@ def run_inference(args) -> dict:
 
     print(f"{'=' * 60}")
     print(f"Timing summary ({precision_str}):")
-    print(f"  t_load       = {t_load:.3f}s")
-    print(f"  t_preprocess = {t_preprocess:.3f}s")
-    print(f"  t_denoise    = {t_denoise:.3f}s")
-    print(f"  t_postprocess= {t_postprocess:.3f}s")
-    print(f"  t_total      = {t_total:.3f}s")
-    print(f"  output_video = {output_video}")
+    print(f"  t_load        = {t_load:.4f}s")
+    print(f"  t_preprocess  = {t_preprocess:.4f}s")
+    print(f"  t_denoise     = {t_denoise:.4f}s")
+    print(f"  t_postprocess = {t_postprocess:.4f}s")
+    print(f"  t_total       = {t_total:.4f}s")
+    print(f"  output_video  = {output_video}")
     print(f"{'=' * 60}\n")
 
     return result
+
+
+# ---------------------------------------------------------------------------
+# run_inference — main entry point
+# ---------------------------------------------------------------------------
+
+
+def run_inference(args) -> list[dict]:
+    """Main entry point: benchmark one or both precisions and generate report.
+
+    1. Determine precision list: if args.precision is set, use [args.precision];
+       otherwise use ['bf16', 'fp16'].
+    2. Create args.output_dir if it doesn't exist.
+    3. Collect system info via collect_system_info().
+    4. Loop over each precision, calling run_inference_single(args, prec).
+    5. Call generate_benchmark_report() to write cosmos_benchmark_results.md.
+    6. Return the list of result dicts.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed CLI arguments.
+
+    Returns
+    -------
+    list[dict]
+        List of result dicts, one per precision benchmarked.
+    """
+    # 1. Determine precision list.
+    if args.precision is not None:
+        precisions = [args.precision]
+    else:
+        precisions = ["bf16", "fp16"]
+
+    # 2. Create output directory.
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    # 3. Collect system info.
+    system_info = collect_system_info()
+    print("\n[system] System information:")
+    for k, v in system_info.items():
+        print(f"  {k}: {v}")
+    print()
+
+    # 4. Loop over precisions.
+    results_list: list[dict] = []
+    for prec in precisions:
+        print(f"\n{'#' * 60}")
+        print(f"# Benchmarking precision: {prec.upper()}")
+        print(f"{'#' * 60}")
+        result = run_inference_single(args, prec)
+        results_list.append(result)
+
+    # 5. Generate benchmark report.
+    generate_benchmark_report(results_list, system_info, args.output_dir)
+
+    # 6. Return results.
+    return results_list
 
 
 # ---------------------------------------------------------------------------
@@ -1208,7 +1325,7 @@ def run_inference(args) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _parse_args(argv=None) -> argparse.Namespace:
+if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="Run timed Cosmos 1.0 Image2World inference pipeline.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -1226,8 +1343,11 @@ def _parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument(
         "--precision",
         choices=["bf16", "fp16"],
-        default="bf16",
-        help="Floating-point precision: bf16 or fp16.",
+        default=None,
+        help=(
+            "Floating-point precision: bf16 or fp16. "
+            "If omitted, runs BOTH bf16 and fp16 sequentially."
+        ),
     )
     parser.add_argument(
         "--num-frames",
@@ -1251,54 +1371,11 @@ def _parse_args(argv=None) -> argparse.Namespace:
         default="",
         help="Path to local model checkpoints (tried before HuggingFace Hub).",
     )
-    return parser.parse_args(argv)
-
-
-if __name__ == "__main__":
-    args = _parse_args()
+    args = parser.parse_args()
     try:
-        # Collect system info once.
-        system_info = get_system_info()
-        print("\n[system] System information:")
-        for k, v in system_info.items():
-            print(f"  {k}: {v}")
-        print()
-
-        # Determine which precisions to benchmark.
-        # By default benchmark both BF16 and FP16 in a single run.
-        precisions_to_run = ["bf16", "fp16"]
-
-        # If user explicitly specified a single precision, respect it;
-        # but we always run both when the default is used.
-        # Detect whether --precision was explicitly passed on the command line.
-        explicit_precision = False
-        for arg in sys.argv[1:]:
-            if arg.startswith("--precision"):
-                explicit_precision = True
-                break
-        if explicit_precision:
-            precisions_to_run = [args.precision]
-
-        all_results: list[dict] = []
-
-        for prec in precisions_to_run:
-            print(f"\n{'#' * 60}")
-            print(f"# Benchmarking precision: {prec.upper()}")
-            print(f"{'#' * 60}")
-            # Override precision for this run.
-            args.precision = prec
-            result = run_inference(args)
-            all_results.append(result)
-
-        # Generate benchmark markdown report.
-        _generate_benchmark_markdown(all_results, system_info, args.output_dir)
-
-        # Print results as JSON to stdout.
-        if len(all_results) == 1:
-            print(json.dumps(all_results[0], indent=2))
-        else:
-            print(json.dumps(all_results, indent=2))
-
+        results = run_inference(args)
+        for r in results:
+            print(json.dumps(r))
     except Exception:
         traceback.print_exc()
         sys.exit(1)
