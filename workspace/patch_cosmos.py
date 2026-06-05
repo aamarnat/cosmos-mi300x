@@ -241,19 +241,151 @@ def apply_device_patches(
 
 
 # ---------------------------------------------------------------------------
-# Patch Category 2 — (stub, not yet implemented)
+# Patch Category 2 — Import redirection for TE / Apex / Megatron
 # ---------------------------------------------------------------------------
 
-def apply_import_patches(
+# Sentinel that guards idempotency for the import-redirect block.
+_IMPORT_REDIRECT_SENTINEL = "# PATCHED-ROCM: import-redirect"
+
+# The shim-injection block inserted verbatim near the top of qualifying files.
+_IMPORT_REDIRECT_BLOCK = """\
+# PATCHED-ROCM: import-redirect — inject ROCm shim modules before real imports
+import sys, importlib
+try:
+    from cosmos_rocm_shim import transformer_engine as _te_shim
+    sys.modules.setdefault('transformer_engine', _te_shim)
+    for _submod in ['transformer_engine.pytorch', 'transformer_engine.pytorch.attention',
+                    'transformer_engine.pytorch.transformer', 'transformer_engine.pytorch.module']:
+        sys.modules.setdefault(_submod, importlib.import_module(_submod.replace('transformer_engine', 'cosmos_rocm_shim.transformer_engine', 1)))
+except ImportError:
+    pass  # shim not installed, proceed with real TE
+try:
+    from cosmos_rocm_shim import apex as _apex_shim
+    sys.modules.setdefault('apex', _apex_shim)
+    sys.modules.setdefault('apex.normalization', importlib.import_module('cosmos_rocm_shim.apex.normalization'))
+    sys.modules.setdefault('apex.optimizers', importlib.import_module('cosmos_rocm_shim.apex.optimizers'))
+except ImportError:
+    pass
+try:
+    from cosmos_rocm_shim import megatron as _meg_shim
+    sys.modules.setdefault('megatron', _meg_shim)
+    sys.modules.setdefault('megatron.core', importlib.import_module('cosmos_rocm_shim.megatron.core'))
+except ImportError:
+    pass
+"""
+
+# Patterns whose presence in a file triggers injection of the redirect block.
+_REDIRECT_TRIGGER_PATTERNS: List[re.Pattern] = [  # type: ignore[type-arg]
+    re.compile(r"^\s*(import|from)\s+transformer_engine\b", re.MULTILINE),
+    re.compile(r"^\s*(import|from)\s+apex\b", re.MULTILINE),
+    re.compile(r"^\s*(import|from)\s+megatron\b", re.MULTILINE),
+]
+
+# os.sep-normalised suffix that identifies the Cosmos package entry point.
+_COSMOS_INIT_SUFFIX = os.path.join("Cosmos", "__init__.py")
+
+
+def _needs_redirect(filepath: str, content: str) -> bool:
+    """Return True if *filepath* should receive the import-redirect block.
+
+    A file qualifies when it:
+      * imports transformer_engine, apex, or megatron, **or**
+      * is the Cosmos package entry point (``Cosmos/__init__.py``).
+    """
+    # Normalise path separators for a reliable suffix check.
+    normalised = os.path.normpath(filepath)
+    if normalised.endswith(_COSMOS_INIT_SUFFIX):
+        return True
+    return any(pat.search(content) for pat in _REDIRECT_TRIGGER_PATTERNS)
+
+
+def _insertion_point(content: str) -> int:
+    """Return the character offset at which to insert the redirect block.
+
+    Rules (applied in order):
+      1. Skip past a leading ``#!/…`` shebang line (if present).
+      2. Skip past any existing ``import sys`` line (to avoid duplicating it).
+      3. Return the offset of the start of the next line.
+
+    The result is always the beginning of a line (i.e. right after a ``\\n``
+    or at position 0 when the file is empty).
+    """
+    lines = content.splitlines(keepends=True)
+    insert_after = 0  # index of the last line we want to appear *before* the block
+
+    # Rule 1: shebang on the very first line.
+    if lines and lines[0].startswith("#!"):
+        insert_after = 1
+
+    # Rule 2: ``import sys`` anywhere in the first ~20 lines following the shebang.
+    #         We limit the look-ahead so we don't accidentally skip deep into the file.
+    search_limit = min(insert_after + 20, len(lines))
+    for i in range(insert_after, search_limit):
+        if re.match(r"^\s*import\s+sys\b", lines[i]):
+            insert_after = i + 1
+            break
+
+    # Convert line index → character offset.
+    return sum(len(l) for l in lines[:insert_after])
+
+
+def apply_import_redirection_patches(
     filepath: str,
     content: str,
     patch_logger: PatchLogger,
 ) -> str:
+    """Prepend the ROCm shim-injection block to files that import TE/Apex/Megatron.
+
+    Idempotency: if ``_IMPORT_REDIRECT_SENTINEL`` is already present anywhere
+    in *content* the function returns *content* unchanged.
+
+    The block is inserted:
+      * after a ``#!/…`` shebang (if one exists), and
+      * after an existing ``import sys`` line (to avoid duplicate imports),
+      * before everything else.
+
+    A ``PatchRecord`` is emitted for every file that receives the block,
+    reporting the 1-based line number of insertion and a short description.
     """
-    Redirect NVIDIA-only imports (transformer_engine, apex) to ROCm shim
-    equivalents.  **Not yet implemented — stub.**
-    """
-    pass  # noqa: PIE790
+    # --- Idempotency guard ---------------------------------------------------
+    if _IMPORT_REDIRECT_SENTINEL in content:
+        return content
+
+    # --- Trigger check -------------------------------------------------------
+    if not _needs_redirect(filepath, content):
+        return content
+
+    # --- Locate insertion point ----------------------------------------------
+    offset = _insertion_point(content)
+
+    # --- Build new content ---------------------------------------------------
+    # Ensure there is a blank line between the injected block and whatever
+    # follows, for readability.  We also need a trailing newline on the block
+    # itself (already present in _IMPORT_REDIRECT_BLOCK).
+    separator = "\n" if (offset > 0 and not content[offset - 1:offset] == "\n") else ""
+    new_content = (
+        content[:offset]
+        + separator
+        + _IMPORT_REDIRECT_BLOCK
+        + content[offset:]
+    )
+
+    # --- Compute 1-based line number of the insertion ------------------------
+    insert_line = content[:offset].count("\n") + 1
+
+    # --- Log -----------------------------------------------------------------
+    patch_logger.record(
+        filepath,
+        insert_line,
+        "Inserted ROCm shim import-redirect block (TE / Apex / Megatron)",
+    )
+
+    return new_content
+
+
+# Alias so callers can use either the old internal name or the public name from
+# the task specification.
+apply_import_patches = apply_import_redirection_patches
 
 
 # ---------------------------------------------------------------------------
@@ -310,9 +442,11 @@ def patch_file(
 
     content = original
 
-    # Apply patch categories (stubs return None; guard with ``or content``).
+    # Apply patch categories in sequence.
+    # Categories 3 & 4 are still stubs that return None; the ``or content``
+    # guard ensures we always have a valid string regardless.
     content = apply_device_patches(filepath, content, patch_logger) or content
-    content = apply_import_patches(filepath, content, patch_logger) or content
+    content = apply_import_redirection_patches(filepath, content, patch_logger) or content
     content = apply_kernel_patches(filepath, content, patch_logger) or content
     content = apply_flash_attention_patches(filepath, content, patch_logger) or content
 
