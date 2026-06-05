@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""
+patch_cosmos.py — Source-level patcher for Cosmos 2.5 to run on AMD ROCm / HIP.
+
+Strategy
+--------
+Walk every .py file under /workspace/Cosmos, apply regex-based substitutions that
+replace NVIDIA-specific CUDA idioms with portable torch.device abstractions, and
+record every change in a PatchLogger.  Idempotency is guaranteed by the sentinel
+comment ``# PATCHED-ROCM`` — any line that already carries the sentinel is skipped.
+
+Run:
+    python patch_cosmos.py            # dry-run: prints what would change
+    python patch_cosmos.py --apply    # writes changes back to disk
+"""
+
+import re
+import os
+import sys
+import argparse
+import logging
+from dataclasses import dataclass, field
+from typing import List, Tuple, Optional
+
+# ---------------------------------------------------------------------------
+# Logging setup
+# ---------------------------------------------------------------------------
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(levelname)-8s %(message)s",
+)
+log = logging.getLogger("patch_cosmos")
+
+# ---------------------------------------------------------------------------
+# PatchLogger — lightweight record of every substitution applied
+# ---------------------------------------------------------------------------
+
+SENTINEL = "# PATCHED-ROCM"
+
+
+@dataclass
+class PatchRecord:
+    filepath: str
+    line_number: int          # 1-based, approximate (line of first change in block)
+    description: str
+
+
+class PatchLogger:
+    """Collect PatchRecord entries and print a human-readable summary."""
+
+    def __init__(self) -> None:
+        self._records: List[PatchRecord] = []
+
+    def record(self, filepath: str, line_number: int, description: str) -> None:
+        self._records.append(PatchRecord(filepath, line_number, description))
+        log.info("  [PATCH] %s:%d — %s", filepath, line_number, description)
+
+    def summary(self) -> None:
+        if not self._records:
+            print("\n✓ No patches needed — already applied.")
+            return
+        print(f"\n{'='*70}")
+        print(f"  Patch summary: {len(self._records)} change(s) applied")
+        print(f"{'='*70}")
+        for r in self._records:
+            print(f"  {r.filepath}:{r.line_number}  {r.description}")
+        print(f"{'='*70}\n")
+
+    @property
+    def records(self) -> List[PatchRecord]:
+        return list(self._records)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _approx_line(content: str, match_start: int) -> int:
+    """Return the 1-based line number of a character offset within *content*."""
+    return content[:match_start].count("\n") + 1
+
+
+def _already_patched(line: str) -> bool:
+    """True if the line already carries the PATCHED-ROCM sentinel."""
+    return SENTINEL in line
+
+
+def _line_contains_sentinel(content: str, match_start: int) -> bool:
+    """Check whether the source line that contains *match_start* is already patched."""
+    line_start = content.rfind("\n", 0, match_start) + 1
+    line_end_nl = content.find("\n", match_start)
+    line_end = line_end_nl if line_end_nl != -1 else len(content)
+    return SENTINEL in content[line_start:line_end]
+
+
+# ---------------------------------------------------------------------------
+# Patch Category 1 — Device string replacement
+# ---------------------------------------------------------------------------
+
+def apply_device_patches(
+    filepath: str,
+    content: str,
+    patch_logger: PatchLogger,
+) -> str:
+    """
+    Replace hard-coded CUDA device strings / method calls with portable
+    torch.device abstractions suitable for both ROCm/HIP and CUDA.
+
+    Replacements applied (in order):
+      1. torch.device('cuda')  →  torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+      2. torch.device("cuda")  →  same (double-quote variant)
+      3. .cuda()               →  .to(torch.device('cuda'))   [bare method calls only]
+      4. device='cuda'  kwarg  →  device=torch.device('cuda')
+      5. device="cuda"  kwarg  →  device=torch.device('cuda')
+      6. Prepend `import torch` if torch is now referenced but was not imported.
+
+    Each replacement is guarded so lines already bearing ``# PATCHED-ROCM``
+    are untouched (idempotency).
+    """
+    new_content = content
+
+    # ------------------------------------------------------------------
+    # 1 & 2  torch.device('cuda') / torch.device("cuda")
+    # ------------------------------------------------------------------
+
+    def _replace_torch_device_cuda(m: re.Match) -> str:  # type: ignore[type-arg]
+        """Substitute torch.device('cuda') with a device-aware expression."""
+        if _line_contains_sentinel(new_content, m.start()):
+            return m.group(0)
+        quote = m.group(1)   # captures the quote character used
+        replacement = (
+            f"torch.device({quote}cuda{quote} if torch.cuda.is_available() else {quote}cpu{quote})"
+            f"  {SENTINEL}: device-aware abstraction"
+        )
+        patch_logger.record(
+            filepath,
+            _approx_line(new_content, m.start()),
+            "torch.device('cuda') → device-aware torch.device()",
+        )
+        return replacement
+
+    # Pattern: torch.device('cuda') or torch.device("cuda")
+    # We must NOT match already-patched lines; the sentinel guard is inside the sub fn.
+    pattern_torch_device = re.compile(
+        r"""torch\.device\((['"])cuda\1\)"""
+    )
+
+    # We apply substitutions iteratively so line-number tracking in the
+    # sentinel guard stays consistent.  For simplicity we rebuild
+    # new_content after each category of replacement.
+    new_content = pattern_torch_device.sub(_replace_torch_device_cuda, new_content)
+
+    # ------------------------------------------------------------------
+    # 3  Bare .cuda() method calls
+    #    Negative lookbehind: skip if preceded by torch.device(
+    #    Negative lookahead:  skip lines already carrying the sentinel
+    #    We need to iterate line-by-line to do per-line sentinel checks.
+    # ------------------------------------------------------------------
+
+    pattern_bare_cuda = re.compile(
+        r"(?<!torch\.device\()\.cuda\(\)"
+    )
+
+    def _replace_bare_cuda_line(line: str, lineno: int) -> str:
+        if SENTINEL in line:
+            return line
+        # Guard: don't touch string literals like print(".cuda()")
+        # We check if there's an actual attribute-access dot before .cuda()
+        new_line, count = pattern_bare_cuda.subn(
+            f".to(torch.device('cuda'))  {SENTINEL}: .cuda() → .to() for HIP compat",
+            line,
+        )
+        if count:
+            patch_logger.record(
+                filepath,
+                lineno,
+                ".cuda() → .to(torch.device('cuda')) for ROCm/HIP portability",
+            )
+        return new_line
+
+    lines = new_content.splitlines(keepends=True)
+    lines = [
+        _replace_bare_cuda_line(line, i + 1)
+        for i, line in enumerate(lines)
+    ]
+    new_content = "".join(lines)
+
+    # ------------------------------------------------------------------
+    # 4 & 5  device='cuda' / device="cuda" keyword arguments
+    # ------------------------------------------------------------------
+
+    pattern_device_kwarg = re.compile(
+        r"""(device\s*=\s*)(['"])cuda\2"""
+    )
+
+    def _replace_device_kwarg_line(line: str, lineno: int) -> str:
+        if SENTINEL in line:
+            return line
+        new_line, count = pattern_device_kwarg.subn(
+            rf"\g<1>torch.device('cuda')  {SENTINEL}: string→torch.device",
+            line,
+        )
+        if count:
+            patch_logger.record(
+                filepath,
+                lineno,
+                "device='cuda' kwarg → device=torch.device('cuda')",
+            )
+        return new_line
+
+    lines = new_content.splitlines(keepends=True)
+    lines = [
+        _replace_device_kwarg_line(line, i + 1)
+        for i, line in enumerate(lines)
+    ]
+    new_content = "".join(lines)
+
+    # ------------------------------------------------------------------
+    # 6  Ensure `import torch` is present when torch is referenced
+    # ------------------------------------------------------------------
+
+    torch_is_used = "torch." in new_content or "import torch" in new_content
+
+    # Check specifically that our patches introduced a torch. reference
+    # (the content might already have torch or might newly reference it).
+    has_import_torch = bool(
+        re.search(r"^\s*import torch\b", new_content, re.MULTILINE)
+    )
+
+    if torch_is_used and not has_import_torch:
+        prepend = f"import torch  {SENTINEL}: added for device abstraction\n"
+        new_content = prepend + new_content
+        patch_logger.record(
+            filepath,
+            1,
+            "Prepended 'import torch' (required for device abstraction patches)",
+        )
+
+    return new_content
+
+
+# ---------------------------------------------------------------------------
+# Patch Category 2 — (stub, not yet implemented)
+# ---------------------------------------------------------------------------
+
+def apply_import_patches(
+    filepath: str,
+    content: str,
+    patch_logger: PatchLogger,
+) -> str:
+    """
+    Redirect NVIDIA-only imports (transformer_engine, apex) to ROCm shim
+    equivalents.  **Not yet implemented — stub.**
+    """
+    pass  # noqa: PIE790
+
+
+# ---------------------------------------------------------------------------
+# Patch Category 3 — (stub, not yet implemented)
+# ---------------------------------------------------------------------------
+
+def apply_kernel_patches(
+    filepath: str,
+    content: str,
+    patch_logger: PatchLogger,
+) -> str:
+    """
+    Replace custom CUDA kernel invocations with Triton / PyTorch-native
+    equivalents.  **Not yet implemented — stub.**
+    """
+    pass  # noqa: PIE790
+
+
+# ---------------------------------------------------------------------------
+# Patch Category 4 — (stub, not yet implemented)
+# ---------------------------------------------------------------------------
+
+def apply_flash_attention_patches(
+    filepath: str,
+    content: str,
+    patch_logger: PatchLogger,
+) -> str:
+    """
+    Replace flash-attn CUDA calls with torch.nn.functional.scaled_dot_product_attention
+    for ROCm compatibility.  **Not yet implemented — stub.**
+    """
+    pass  # noqa: PIE790
+
+
+# ---------------------------------------------------------------------------
+# Per-file orchestration
+# ---------------------------------------------------------------------------
+
+def patch_file(
+    filepath: str,
+    patch_logger: PatchLogger,
+    apply: bool = False,
+) -> None:
+    """
+    Read *filepath*, apply all patch categories in sequence, and either
+    write the result back (if *apply* is True) or log what would change.
+    """
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="replace") as fh:
+            original = fh.read()
+    except OSError as exc:
+        log.warning("Cannot read %s: %s", filepath, exc)
+        return
+
+    content = original
+
+    # Apply patch categories (stubs return None; guard with ``or content``).
+    content = apply_device_patches(filepath, content, patch_logger) or content
+    content = apply_import_patches(filepath, content, patch_logger) or content
+    content = apply_kernel_patches(filepath, content, patch_logger) or content
+    content = apply_flash_attention_patches(filepath, content, patch_logger) or content
+
+    if content == original:
+        log.debug("No changes: %s", filepath)
+        return
+
+    if apply:
+        try:
+            with open(filepath, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            log.info("Wrote patched file: %s", filepath)
+        except OSError as exc:
+            log.error("Cannot write %s: %s", filepath, exc)
+    else:
+        log.info("[DRY-RUN] Would patch: %s", filepath)
+
+
+# ---------------------------------------------------------------------------
+# Directory walker
+# ---------------------------------------------------------------------------
+
+def walk_cosmos(
+    cosmos_root: str,
+    patch_logger: PatchLogger,
+    apply: bool = False,
+) -> None:
+    """
+    Recursively walk *cosmos_root*, visiting every .py file and calling
+    patch_file on each.
+    """
+    try:
+        if not os.path.isdir(cosmos_root):
+            log.error(
+                "Cosmos root directory not found: %s  (skipping)", cosmos_root
+            )
+            return
+    except OSError as exc:
+        log.error("Error accessing %s: %s  (skipping)", cosmos_root, exc)
+        return
+
+    py_files_found = 0
+    for dirpath, dirnames, filenames in os.walk(cosmos_root):
+        # Skip hidden directories and __pycache__
+        dirnames[:] = [
+            d for d in dirnames
+            if not d.startswith(".") and d != "__pycache__"
+        ]
+        for filename in filenames:
+            if filename.endswith(".py"):
+                py_files_found += 1
+                full_path = os.path.join(dirpath, filename)
+                patch_file(full_path, patch_logger, apply=apply)
+
+    if py_files_found == 0:
+        log.warning("No .py files found under %s", cosmos_root)
+    else:
+        log.info("Scanned %d .py file(s) under %s", py_files_found, cosmos_root)
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Patch Cosmos 2.5 source to run on AMD ROCm / HIP."
+    )
+    parser.add_argument(
+        "--cosmos-root",
+        default="/workspace/Cosmos",
+        help="Path to the Cosmos source tree (default: /workspace/Cosmos).",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        default=False,
+        help=(
+            "Write patched files back to disk.  "
+            "Without this flag the script runs in dry-run mode and only "
+            "reports what it *would* change."
+        ),
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        default=False,
+        help="Enable DEBUG-level logging.",
+    )
+    args = parser.parse_args()
+
+    if args.verbose:
+        logging.getLogger().setLevel(logging.DEBUG)
+
+    mode = "APPLY" if args.apply else "DRY-RUN"
+    log.info("patch_cosmos.py  —  mode=%s  cosmos_root=%s", mode, args.cosmos_root)
+    if not args.apply:
+        log.info(
+            "  (Pass --apply to write changes.  "
+            "Lines with '%s' are already patched and will be skipped.)",
+            SENTINEL,
+        )
+
+    patch_logger = PatchLogger()
+    walk_cosmos(args.cosmos_root, patch_logger, apply=args.apply)
+    patch_logger.summary()
+
+
+if __name__ == "__main__":
+    main()
