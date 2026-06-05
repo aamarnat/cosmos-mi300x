@@ -16,9 +16,12 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 # Step 1 — sys.path setup
 # ---------------------------------------------------------------------------
-def _setup_sys_path() -> tuple[Path, Path]:
+def _setup_sys_path() -> tuple:
     """Ensure the *parent* of the patches/ directory is on sys.path so that
-    ``from patches.xxx import yyy`` resolves correctly regardless of CWD."""
+    ``from patches.xxx import yyy`` resolves correctly regardless of CWD.
+
+    Returns (patches_dir, patches_parent).
+    """
     patches_dir = Path(__file__).resolve().parent          # …/patches
     patches_parent = patches_dir.parent                    # …/ (project root)
 
@@ -29,9 +32,9 @@ def _setup_sys_path() -> tuple[Path, Path]:
 
 
 # ---------------------------------------------------------------------------
-# Replacement & comment-out rule definitions
+# Step 3 — Replacement rules: list of (old_string, new_string, label) tuples
 # ---------------------------------------------------------------------------
-REPLACEMENT_RULES: list[tuple[str, str, str]] = [
+REPLACEMENT_RULES = [
     # Transformer-engine replacements
     (
         "from transformer_engine.pytorch import Linear",
@@ -77,10 +80,15 @@ REPLACEMENT_RULES: list[tuple[str, str, str]] = [
     ),
 ]
 
-# Regex to match bare "import transformer_engine …" lines that should be
-# commented out.  We skip:
-#   • lines already starting with '#'
-#   • lines that reference patches.te_replacement (already patched)
+
+# ---------------------------------------------------------------------------
+# Step 4 — Comment-out rules for bare ``import transformer_engine`` lines
+# ---------------------------------------------------------------------------
+# Regex matches lines like ``import transformer_engine`` or
+# ``import transformer_engine.pytorch`` at any indentation level.
+# Lines already starting with ``#`` will NOT match (the leading ``\s*``
+# does not consume ``#``), and lines containing ``patches.te_replacement``
+# are explicitly skipped in the replacer callback.
 _BARE_TE_IMPORT_RE = re.compile(
     r"^(\s*)(import transformer_engine.*)$",
     re.MULTILINE,
@@ -88,13 +96,14 @@ _BARE_TE_IMPORT_RE = re.compile(
 
 
 def _comment_out_bare_te_imports(content: str) -> str:
-    """Prepend '# [ROCm-patched] ' to any bare `import transformer_engine`
+    """Prepend ``# [ROCm-patched] `` to any bare ``import transformer_engine``
     lines that are not already commented out and not already redirected."""
 
     def _replacer(match: re.Match) -> str:
         indent = match.group(1)
         rest = match.group(2)
-        # Skip if already commented out
+        # Skip if already commented out (defensive — regex excludes ``#``
+        # prefixed lines, but an extra guard doesn't hurt).
         if rest.lstrip().startswith("#"):
             return match.group(0)
         # Skip if this line has already been redirected to our shim
@@ -106,13 +115,19 @@ def _comment_out_bare_te_imports(content: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Core patching logic
+# Step 5 — Core per-file patching logic
 # ---------------------------------------------------------------------------
-def _patch_file(filepath: Path) -> list[str]:
-    """Apply all rules to *filepath* in-place.
+def _patch_file(filepath: Path) -> list:
+    """Apply all replacement rules and comment-out rules to *filepath*
+    in-place.
 
     Returns a (possibly empty) list of labels for rules that were applied.
     An empty list means the file was not modified.
+
+    **Idempotency**: each replacement rule is applied ONLY when *old* is
+    present AND *new* is NOT already present.  The comment-out regex skips
+    lines already prefixed with ``#``.  Running twice therefore produces
+    identical file contents.
     """
     try:
         original = filepath.read_text(encoding="utf-8", errors="replace")
@@ -121,20 +136,21 @@ def _patch_file(filepath: Path) -> list[str]:
         return []
 
     content = original
-    applied_labels: list[str] = []
+    applied_labels = []
 
-    # Apply string replacement rules (idempotent: skip if new already present)
+    # --- String replacement rules (idempotent: skip if new already present) ---
     for old, new, label in REPLACEMENT_RULES:
         if old in content and new not in content:
             content = content.replace(old, new)
             applied_labels.append(label)
 
-    # Apply comment-out rules for remaining bare TE imports
+    # --- Comment-out rules for remaining bare TE imports ---
     patched = _comment_out_bare_te_imports(content)
     if patched != content:
         applied_labels.append("TE:bare-import-commented")
         content = patched
 
+    # Write back only if something actually changed
     if content != original:
         try:
             filepath.write_text(content, encoding="utf-8")
@@ -146,7 +162,12 @@ def _patch_file(filepath: Path) -> list[str]:
 
 
 def _is_inside_patches_dir(filepath: Path) -> bool:
-    """Return True if *filepath* lives inside a directory named 'patches'."""
+    """Return True if *filepath* lives inside a directory named ``patches/``.
+
+    Uses the path parts of the *relative* path (caller must pass a path
+    relative to the scan root) so that we don't accidentally match
+    unrelated ``patches`` segments in the filesystem prefix.
+    """
     return any(part == "patches" for part in filepath.parts)
 
 
@@ -154,9 +175,9 @@ def _is_inside_patches_dir(filepath: Path) -> bool:
 # Entry point
 # ---------------------------------------------------------------------------
 def main() -> None:
-    # ---- argument parsing --------------------------------------------------
+    # ---- CLI interface -------------------------------------------------------
     parser = argparse.ArgumentParser(
-        description="Apply ROCm compatibility patches to the Cosmos source tree."
+        description="Apply ROCm compatibility patches to the Cosmos source tree.",
     )
     parser.add_argument(
         "--cosmos-src",
@@ -168,20 +189,23 @@ def main() -> None:
 
     cosmos_src = Path(args.cosmos_src).resolve()
     if not cosmos_src.exists() or not cosmos_src.is_dir():
-        print(f"ERROR: --cosmos-src '{args.cosmos_src}' does not exist or is not a directory.")
+        print(
+            f"ERROR: --cosmos-src '{args.cosmos_src}' does not exist "
+            f"or is not a directory."
+        )
         sys.exit(1)
 
-    # ---- Step 1 — sys.path setup -------------------------------------------
+    # ---- Step 1 — sys.path setup ---------------------------------------------
     patches_dir, _patches_parent = _setup_sys_path()
 
-    # ---- Step 2 — Install sys.modules shims --------------------------------
-    from patches.remove_apex import install_apex_shim          # noqa: E402
+    # ---- Step 2 — Install sys.modules shims ----------------------------------
+    from patches.remove_apex import install_apex_shim            # noqa: E402
     from patches.replace_flash_attn import install_flash_attn_shim  # noqa: E402
 
     install_apex_shim()
     install_flash_attn_shim()
 
-    # ---- Step 5 — Scan and patch -------------------------------------------
+    # ---- Step 5 — Scan and patch ---------------------------------------------
     total_patched = 0
 
     for filepath in sorted(cosmos_src.rglob("*.py")):
@@ -194,17 +218,18 @@ def main() -> None:
             print(f"PATCHED: {filepath} — {', '.join(applied)}")
             total_patched += 1
 
-    # ---- Step 6 — Ensure patches/__init__.py exists ------------------------
+    # ---- Step 6 — Ensure patches/__init__.py exists --------------------------
     init_py = patches_dir / "__init__.py"
     if not init_py.exists():
         init_py.write_text(
             '"""ROCm compatibility patches for Cosmos'
-            " — transformer_engine, flash_attn, and apex replacements.\"\"\"\n",
+            " — transformer_engine, flash_attn, and apex replacements."
+            '"""\n',
             encoding="utf-8",
         )
         print(f"CREATED: {init_py}")
 
-    # ---- Step 7 — Symlink patches/ into Cosmos tree ------------------------
+    # ---- Step 7 — Symlink patches/ into Cosmos tree --------------------------
     cosmos_patches_link = cosmos_src / "patches"
 
     if cosmos_patches_link.is_symlink():
@@ -215,7 +240,8 @@ def main() -> None:
         else:
             print(
                 f"WARNING: {cosmos_patches_link} is a symlink but points to "
-                f"'{current_target}' instead of '{patches_dir}'. Skipping symlink update."
+                f"'{current_target}' instead of '{patches_dir}'. "
+                f"Skipping symlink update."
             )
     elif cosmos_patches_link.exists():
         # A real directory (or file) already exists — leave it alone.
@@ -227,7 +253,7 @@ def main() -> None:
         cosmos_patches_link.symlink_to(patches_dir)
         print(f"SYMLINKED: {cosmos_patches_link} -> {patches_dir}")
 
-    # ---- Step 8 — Summary logging ------------------------------------------
+    # ---- Step 8 — Summary logging --------------------------------------------
     print(f"\nTotal files patched: {total_patched}")
     print("All patches applied successfully.")
 
@@ -235,6 +261,6 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except Exception as exc:  # pylint: disable=broad-except
+    except Exception as exc:
         print(f"ERROR: {exc}")
         sys.exit(1)
