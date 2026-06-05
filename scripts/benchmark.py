@@ -9,25 +9,18 @@ except ImportError:
 _scripts_dir = os.path.dirname(os.path.abspath(__file__))
 if _scripts_dir not in sys.path:
     sys.path.insert(0, _scripts_dir)
-
 from report_generator import generate_report, generate_partial_report
 from run_inference import run_inference_single
 
 REQUIRED_TIMING_KEYS = ["model_loading", "preprocessing", "denoising", "postprocessing", "total"]
 
-_KEY_MAP = {
-    "t_load": "model_loading",
-    "t_preprocess": "preprocessing",
-    "t_denoise": "denoising",
-    "t_postprocess": "postprocessing",
-    "t_total": "total",
-}
+_KEY_MAP = {"t_load": "model_loading", "t_preprocess": "preprocessing",
+            "t_denoise": "denoising", "t_postprocess": "postprocessing", "t_total": "total"}
 
 
 def collect_system_info() -> dict:
-    info = {}
-    info["gpu_name"] = torch.cuda.get_device_name(0)
-    info["gpu_memory_gb"] = f"{torch.cuda.get_device_properties(0).total_mem / (1024**3):.1f}"
+    info = {"gpu_name": torch.cuda.get_device_name(0),
+            "gpu_memory_gb": f"{torch.cuda.get_device_properties(0).total_mem / (1024**3):.1f}"}
     try:
         with open("/opt/rocm/.info/version") as f:
             info["rocm_version"] = f.read().strip()
@@ -57,11 +50,7 @@ def validate_timings(timings, label) -> dict:
     return timings
 
 
-def _map_timings(raw: dict) -> dict:
-    return {_KEY_MAP[k]: float(raw[k]) for k in _KEY_MAP}
-
-
-def _build_inference_args(output_dir: str) -> argparse.Namespace:
+def run_inference(precision: str, output_dir: str) -> dict:
     ns = argparse.Namespace()
     ns.image = os.path.join(output_dir, "test_input.png")
     ns.output_dir = output_dir
@@ -70,13 +59,8 @@ def _build_inference_args(output_dir: str) -> argparse.Namespace:
     ns.cosmos_src = os.environ.get("COSMOS_SRC", "")
     ns.checkpoint_dir = os.environ.get("CHECKPOINT_DIR", "")
     ns.precision = None
-    return ns
-
-
-def run_inference(precision: str, output_dir: str) -> dict:
-    args = _build_inference_args(output_dir)
-    raw = run_inference_single(args, precision)
-    return _map_timings(raw)
+    raw = run_inference_single(ns, precision)
+    return {_KEY_MAP[k]: float(raw[k]) for k in _KEY_MAP}
 
 
 if __name__ == "__main__":
@@ -91,7 +75,6 @@ if __name__ == "__main__":
     for k, v in system_info.items():
         print(f"  {k}: {v}")
 
-    # Map system_info keys to what report_generator expects
     report_info = {
         "gpu_name": system_info["gpu_name"],
         "gpu_memory": f"{system_info['gpu_memory_gb']} GB",
@@ -134,7 +117,6 @@ if __name__ == "__main__":
         generate_partial_report(report_info, bf16_timings, fp16_timings,
                                 error_messages=errors, output_path=args.report_path)
 
-    # Summary
     print("=" * 50)
     if bf16_timings is not None:
         print(f"  BF16 total time: {bf16_timings['total']:.1f}s")
