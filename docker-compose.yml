@@ -1,0 +1,23 @@
+version: '3.8'
+
+services:
+  cosmos-predict:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cosmos-predict-rocm:latest
+    ipc: host
+    network_mode: host
+    volumes:
+      - ./workspace:/workspace
+    environment:
+      - HUGGING_FACE_HUB_TOKEN=${HUGGING_FACE_HUB_TOKEN}
+      - HSA_OVERRIDE_GFX_VERSION=9.4.2
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    security_opt:
+      - seccomp=unconfined
