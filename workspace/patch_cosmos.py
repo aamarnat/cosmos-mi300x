@@ -260,24 +260,35 @@ def apply_device_patches(
 
     # ------------------------------------------------------------------
     # 6  Ensure `import torch` is present when torch is referenced
+    #
+    # Idempotency guard: only inject `import torch` when THIS function's
+    # own device-patches (steps 1-5) actually modified the content.
+    # If new_content == content at this point, none of our patterns fired,
+    # so we must NOT add `import torch` just because some other patch
+    # category (e.g. flash_attn try/except blocks) already injected
+    # torch-referencing lines in a prior run.  That would break
+    # idempotency for files that were only flash_attn-patched.
     # ------------------------------------------------------------------
 
-    torch_is_used = "torch." in new_content or "import torch" in new_content
+    device_patches_changed = new_content != content
 
-    # Check specifically that our patches introduced a torch. reference
-    # (the content might already have torch or might newly reference it).
     has_import_torch = bool(
         re.search(r"^\s*import torch\b", new_content, re.MULTILINE)
     )
 
-    if torch_is_used and not has_import_torch:
-        prepend = f"import torch  {SENTINEL}: added for device abstraction\n"
-        new_content = prepend + new_content
-        patch_logger.record(
-            filepath,
-            1,
-            "Prepended 'import torch' (required for device abstraction patches)",
-        )
+    # Only add `import torch` when:
+    #   a) this function itself made changes (torch references were introduced), AND
+    #   b) there is no existing `import torch` statement.
+    if device_patches_changed and not has_import_torch:
+        # Double-check torch is actually referenced (defensive guard).
+        if "torch." in new_content:
+            prepend = f"import torch  {SENTINEL}: added for device abstraction\n"
+            new_content = prepend + new_content
+            patch_logger.record(
+                filepath,
+                1,
+                "Prepended 'import torch' (required for device abstraction patches)",
+            )
 
     return new_content
 
