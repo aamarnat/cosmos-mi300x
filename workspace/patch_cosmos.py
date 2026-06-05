@@ -405,19 +405,233 @@ def apply_kernel_patches(
 
 
 # ---------------------------------------------------------------------------
-# Patch Category 4 — (stub, not yet implemented)
+# Patch Category 4 — Flash Attention fallback
 # ---------------------------------------------------------------------------
+
+# Sentinel used to detect an already-patched flash_attn import block.
+_FLASH_ATTN_SENTINEL = "# PATCHED-ROCM: flash_attn fallback"
+
+# Match bare `import flash_attn` (possibly aliased).
+_RE_IMPORT_FLASH_ATTN = re.compile(
+    r"^(?P<indent>[ \t]*)import flash_attn(?P<alias>\s+as\s+\w+)?\s*$",
+    re.MULTILINE,
+)
+
+# Match `from flash_attn import name1, name2, …`
+# Group 1: leading indent; Group 2: submodule path (may be empty string);
+# Group 3: comma-separated names.
+_RE_FROM_FLASH_ATTN = re.compile(
+    r"^(?P<indent>[ \t]*)from flash_attn(?P<submod>(?:\.\w+)*)\s+import\s+(?P<names>[^\\\n]+?)\s*$",
+    re.MULTILINE,
+)
+
+
+def _build_try_block_for_name(
+    name: str,
+    indent: str,
+    submod: str,
+) -> str:
+    """Return a try/except block for a single flash_attn imported name.
+
+    Parameters
+    ----------
+    name:
+        The imported symbol, e.g. ``flash_attn_func`` or ``flash_attn_varlen_func``.
+        May carry an ``as alias`` suffix.
+    indent:
+        Leading whitespace to prepend to every line.
+    submod:
+        The dotted submodule suffix, e.g. ``""`` or ``".ops.triton_ops"``.
+    """
+    # Separate 'real_name' from optional 'as alias'
+    alias_match = re.match(r"^(\w+)\s+as\s+(\w+)$", name.strip())
+    if alias_match:
+        real_name = alias_match.group(1)
+        bound_name = alias_match.group(2)
+    else:
+        real_name = name.strip()
+        bound_name = real_name
+
+    original_import = f"from flash_attn{submod} import {name.strip()}"
+
+    if real_name == "flash_attn_varlen_func":
+        # Varlen has no clean SDPA equivalent — provide a stub raiser.
+        fallback_lines = (
+            f"{indent}    def {bound_name}(*args, **kwargs):\n"
+            f"{indent}        # PATCHED-ROCM: stub fallback — no varlen support via SDPA\n"
+            f"{indent}        raise NotImplementedError(\n"
+            f"{indent}            'flash_attn_varlen_func not available on ROCm; use SDPA path'\n"
+            f"{indent}        )\n"
+        )
+    else:
+        # General case: alias to scaled_dot_product_attention.
+        fallback_lines = (
+            f"{indent}    from torch.nn.functional import "
+            f"scaled_dot_product_attention as {bound_name}\n"
+        )
+
+    block = (
+        f"{indent}{_FLASH_ATTN_SENTINEL}\n"
+        f"{indent}try:\n"
+        f"{indent}    {original_import}\n"
+        f"{indent}except ImportError:\n"
+        f"{fallback_lines}"
+    )
+    return block
+
+
+def _is_inside_try(lines: List[str], line_index: int) -> bool:
+    """Return True if the line at *line_index* is already preceded by ``try:``
+    within the two lines immediately above it (ignoring blank lines).
+
+    We look backwards through non-blank lines; if the first non-blank line
+    we encounter is ``try:`` (possibly with leading indent) we return True.
+    """
+    seen = 0
+    for i in range(line_index - 1, max(line_index - 5, -1), -1):
+        stripped = lines[i].rstrip()
+        if not stripped:
+            continue  # skip blank lines
+        seen += 1
+        if re.match(r"^\s*try\s*:\s*$", stripped):
+            return True
+        if seen >= 2:
+            break
+    return False
+
 
 def apply_flash_attention_patches(
     filepath: str,
     content: str,
     patch_logger: PatchLogger,
 ) -> str:
+    """Wrap flash_attn imports in try/except blocks with SDPA / stub fallbacks.
+
+    Patch logic
+    -----------
+    * Scans for ``from flash_attn… import …`` and ``import flash_attn`` lines.
+    * Skips lines that already carry ``_FLASH_ATTN_SENTINEL`` anywhere in the
+      file (file-level idempotency guard) **or** that are already inside a
+      ``try:`` block (line-level guard, checked within the 2 preceding
+      non-blank lines).
+    * Splits multi-name ``from … import a, b, c`` into one try/except block
+      per name so that each fallback can be tailored individually.
+    * For ``flash_attn_varlen_func``: the except branch defines a stub
+      function that raises ``NotImplementedError``.
+    * For every other name: the except branch aliases
+      ``torch.nn.functional.scaled_dot_product_attention`` to that name.
+    * For bare ``import flash_attn``: wraps the whole statement in a
+      try/except that silently passes on ImportError.
+    * Logs every replacement with filename, line number, and a description.
+
+    Idempotency
+    -----------
+    If ``_FLASH_ATTN_SENTINEL`` is already present anywhere in *content* the
+    function returns *content* unchanged.  This covers the case where the
+    patcher is run twice on the same file.
     """
-    Replace flash-attn CUDA calls with torch.nn.functional.scaled_dot_product_attention
-    for ROCm compatibility.  **Not yet implemented — stub.**
-    """
-    pass  # noqa: PIE790
+    # --- File-level idempotency guard ----------------------------------------
+    if _FLASH_ATTN_SENTINEL in content:
+        return content
+
+    # Work line-by-line so we can do look-behind (is-inside-try) cheaply.
+    lines = content.splitlines(keepends=True)
+    output_lines: List[str] = []
+    changed = False
+
+    i = 0
+    while i < len(lines):
+        raw_line = lines[i]
+        stripped = raw_line.rstrip("\n\r")
+
+        # ------------------------------------------------------------------ #
+        # Case A: `from flash_attn… import name1, name2, …`                  #
+        # ------------------------------------------------------------------ #
+        m_from = _RE_FROM_FLASH_ATTN.match(stripped)
+        if m_from:
+            if _is_inside_try(lines, i):
+                # Already guarded — leave untouched.
+                output_lines.append(raw_line)
+                i += 1
+                continue
+
+            indent = m_from.group("indent")
+            submod = m_from.group("submod")  # e.g. "" or ".ops.triton_ops"
+            names_raw = m_from.group("names")
+
+            # Split on commas (handles 'name', 'name as alias', etc.)
+            names = [n.strip() for n in names_raw.split(",") if n.strip()]
+
+            lineno = i + 1  # 1-based
+            replacement_lines: List[str] = []
+            for name in names:
+                block = _build_try_block_for_name(name, indent, submod)
+                replacement_lines.append(block)
+                # Preserve trailing newline between blocks
+                if not block.endswith("\n"):
+                    replacement_lines.append("\n")
+
+            replacement_text = "\n".join(replacement_lines)
+            # Ensure a trailing newline for the whole replacement chunk.
+            if not replacement_text.endswith("\n"):
+                replacement_text += "\n"
+
+            output_lines.append(replacement_text)
+            changed = True
+
+            desc = (
+                f"flash_attn import ({', '.join(names)}) "
+                f"→ try/except with SDPA/stub fallback"
+            )
+            patch_logger.record(filepath, lineno, desc)
+            i += 1
+            continue
+
+        # ------------------------------------------------------------------ #
+        # Case B: `import flash_attn [as alias]`                              #
+        # ------------------------------------------------------------------ #
+        m_bare = _RE_IMPORT_FLASH_ATTN.match(stripped)
+        if m_bare:
+            if _is_inside_try(lines, i):
+                output_lines.append(raw_line)
+                i += 1
+                continue
+
+            indent = m_bare.group("indent")
+            alias_part = m_bare.group("alias") or ""
+            lineno = i + 1
+
+            block = (
+                f"{indent}{_FLASH_ATTN_SENTINEL}\n"
+                f"{indent}try:\n"
+                f"{indent}    import flash_attn{alias_part}\n"
+                f"{indent}except ImportError:\n"
+                f"{indent}    pass  # flash_attn unavailable on ROCm; "
+                f"use SDPA paths directly\n"
+            )
+            if not block.endswith("\n"):
+                block += "\n"
+
+            output_lines.append(block)
+            changed = True
+            patch_logger.record(
+                filepath,
+                lineno,
+                f"import flash_attn → try/except (ImportError → pass)",
+            )
+            i += 1
+            continue
+
+        # ------------------------------------------------------------------ #
+        # Default: emit line unchanged                                         #
+        # ------------------------------------------------------------------ #
+        output_lines.append(raw_line)
+        i += 1
+
+    if not changed:
+        return content
+
+    return "".join(output_lines)
 
 
 # ---------------------------------------------------------------------------
