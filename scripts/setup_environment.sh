@@ -46,7 +46,7 @@ echo "Cosmos repo pinned to ${COSMOS_COMMIT_SHA}"
 echo ""
 echo "── Step 2/4: Install Python requirements (filtered) ──"
 
-grep -v -i -E 'transformer_engine|flash_attn|apex' "${COSMOS_DIR}/requirements.txt" \
+grep -v -i -E 'transformer[_-]engine|flash[_-]attn|apex' "${COSMOS_DIR}/requirements.txt" \
     | pip install --no-cache-dir -r /dev/stdin
 
 echo "Filtered requirements installed."
