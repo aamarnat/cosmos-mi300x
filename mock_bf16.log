@@ -1,0 +1,5 @@
+SYSINFO_JSON: {"gpu": "Test GPU", "gpu_memory": "192 GB", "rocm_version": "6.2.3", "pytorch_version": "2.3.0", "driver_version": "test"}
+TIMING_JSON: {"section": "model_loading", "wall_s": 11.0, "gpu_ms": 10800.0}
+TIMING_JSON: {"section": "preprocessing", "wall_s": 1.8, "gpu_ms": 1700.0}
+TIMING_JSON: {"section": "denoising", "wall_s": 35.0, "gpu_ms": 34200.0}
+TIMING_JSON: {"section": "postprocessing", "wall_s": 2.5, "gpu_ms": 2400.0}
