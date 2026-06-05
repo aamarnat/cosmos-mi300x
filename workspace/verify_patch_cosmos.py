@@ -8,6 +8,8 @@ Checks:
   Section C: Dry-run idempotency (C1–C7, only if A1–A6 all passed)
 
 Exit code: 0 if all checks pass, 1 if any fail.
+Only stdlib imports — does NOT import torch or any non-stdlib module.
+Does NOT modify patch_cosmos.py or sitecustomize.py — read-only.
 """
 
 import os
@@ -57,7 +59,8 @@ def check_a1():
         with open(PATCH_COSMOS_PY, "r", encoding="utf-8") as fh:
             _patch_source = fh.read()
     return record("A1", exists,
-                  f"{PATCH_COSMOS_PY} exists" if exists else f"{PATCH_COSMOS_PY} NOT FOUND")
+                  f"{PATCH_COSMOS_PY} exists" if exists
+                  else f"{PATCH_COSMOS_PY} NOT FOUND")
 
 
 def check_a2():
@@ -85,8 +88,8 @@ def check_a3():
     for check_id, fn_name in func_names:
         pattern = f"def {fn_name}("
         found = pattern in _patch_source
-        # Also check for close variants (e.g., apply_flash_attention_patches
-        # counts for apply_flash_attn_patches)
+        # The actual implementation may use "apply_flash_attention_patches"
+        # instead of "apply_flash_attn_patches" — accept either variant.
         if not found and fn_name == "apply_flash_attn_patches":
             alt = "def apply_flash_attention_patches("
             found = alt in _patch_source
@@ -95,7 +98,7 @@ def check_a3():
 
 
 def check_a4():
-    """A4: Assert PATCHED-ROCM appears >= 8 times."""
+    """A4: Assert PATCHED-ROCM appears >= 8 times (print count)."""
     count = _patch_source.count("PATCHED-ROCM")
     return record("A4", count >= 8,
                   f"PATCHED-ROCM appears {count} times (need >= 8)")
@@ -111,7 +114,8 @@ def check_a5():
 
 def check_a6():
     """A6: Assert re.sub( or .replace( appears >= 1 time."""
-    has_re_sub = ("re.sub(" in _patch_source or ".subn(" in _patch_source
+    has_re_sub = ("re.sub(" in _patch_source
+                  or ".subn(" in _patch_source
                   or ".sub(" in _patch_source)
     has_replace = ".replace(" in _patch_source
     return record("A6", has_re_sub or has_replace,
@@ -127,7 +131,6 @@ def check_a7():
     lines = _patch_source.splitlines()
 
     # Pattern to find open(..., 'w') and capture the first arg (variable/path).
-    # We match both variable names and string literals.
     write_open_pattern = re.compile(
         r"""open\s*\(\s*([^\s,]+)\s*,\s*['"]w['"]"""
     )
@@ -140,9 +143,8 @@ def check_a7():
         m = write_open_pattern.search(line)
         if m:
             var_name = m.group(1)
-            # Look for a matching open(var_name, ...) with 'r' mode or
-            # without explicit mode (default is 'r') within 10 lines above.
-            # Also accept open(var_name) without mode (defaults to 'r').
+            # Look for a matching open(var_name, ...) within 10 lines above.
+            # Also accept open(var_name) without explicit mode (defaults to 'r').
             read_pattern = re.compile(
                 read_open_pattern_template.format(re.escape(var_name))
             )
@@ -152,8 +154,7 @@ def check_a7():
                 if read_pattern.search(lines[j]):
                     found_read = True
                     break
-            # Also check anywhere above (within the same function scope)
-            # if not found within 10 lines — relaxed check.
+            # Relaxed fallback: search anywhere above in the same file
             if not found_read:
                 for j in range(0, i):
                     if read_pattern.search(lines[j]):
@@ -235,7 +236,10 @@ def check_b5():
 
 
 def check_b6():
-    """B6: Run python -c 'import sitecustomize' with PYTHONPATH=/workspace."""
+    """B6: Run python -c 'import sitecustomize' with PYTHONPATH=/workspace.
+
+    PASS if returncode == 0 OR if stderr contains ImportError/ModuleNotFoundError.
+    """
     if not results.get("B1", {}).get("pass"):
         return record("B6", False, "skipped — file not found")
     env_b6 = dict(os.environ)
@@ -268,10 +272,17 @@ def check_b6():
 # ═══════════════════════════════════════════════════════════════════════════
 
 def check_section_c():
-    """C1–C7: Dry-run idempotency checks. Only runs if A1–A6 all passed."""
+    """C1–C7: Dry-run idempotency checks.
+
+    Only runs if A1–A6 (including A3a–A3d) all passed.
+    Creates a temp directory with synthetic .py files, runs patch_cosmos.py
+    twice, and verifies idempotent behavior.
+    """
     # Gate: check that A1–A6 (and A3a–A3d) all passed.
     gate_ids = ["A1", "A2", "A3a", "A3b", "A3c", "A3d", "A4", "A5", "A6"]
-    gate_passed = all(results.get(cid, {}).get("pass", False) for cid in gate_ids)
+    gate_passed = all(
+        results.get(cid, {}).get("pass", False) for cid in gate_ids
+    )
 
     if not gate_passed:
         msg = "skipped — A1–A6 prerequisite not met"
@@ -289,10 +300,14 @@ def check_section_c():
         dist_py = os.path.join(tmpdir, "dist.py")
 
         model_content = 'device = torch.device("cuda")\nmodel.to("cuda")\n'
-        attn_content = ('from flash_attn import flash_attn_func\n'
-                        'out = flash_attn_func(q, k, v)\n')
-        dist_content = ('init_process_group(backend="nccl")\n'
-                        'import transformer_engine\n')
+        attn_content = (
+            'from flash_attn import flash_attn_func\n'
+            'out = flash_attn_func(q, k, v)\n'
+        )
+        dist_content = (
+            'init_process_group(backend="nccl")\n'
+            'import transformer_engine\n'
+        )
 
         try:
             with open(model_py, "w", encoding="utf-8") as fh:
@@ -305,7 +320,6 @@ def check_section_c():
                    f"created {model_py}, {attn_py}, {dist_py}")
         except Exception as exc:
             record("C1", False, f"failed to create files: {exc}")
-            # Can't continue without the files
             for cid in ["C2", "C3", "C4", "C5", "C6", "C7"]:
                 record(cid, False, "skipped — C1 failed")
             return
@@ -333,7 +347,7 @@ def check_section_c():
         except Exception as exc:
             record("C2", False, f"subprocess error: {exc}")
 
-        # ── C3: Assert PATCHED-ROCM in >= 1 file ──
+        # ── C3: Read files; assert PATCHED-ROCM in >= 1 file ──
         found_patched_in = []
         for fpath in [model_py, attn_py, dist_py]:
             if os.path.isfile(fpath):
@@ -344,7 +358,8 @@ def check_section_c():
         record("C3", len(found_patched_in) > 0,
                f"PATCHED-ROCM found in: {found_patched_in}")
 
-        # ── C4: No line has device="cuda" or device='cuda' without PATCHED-ROCM ──
+        # ── C4: Assert no line has device="cuda" or device='cuda' without
+        #        PATCHED-ROCM on same line ──
         c4_violations = []
         for fpath in [model_py, attn_py, dist_py]:
             if os.path.isfile(fpath):
@@ -360,7 +375,7 @@ def check_section_c():
                f"violations: {c4_violations}" if c4_violations
                else "no unpatched device='cuda' lines")
 
-        # ── C5: Run patch_cosmos.py AGAIN, assert exit 0 ──
+        # ── C5: Run patch_cosmos.py AGAIN with same env, assert exit 0 ──
         result_c5 = None
         try:
             result_c5 = subprocess.run(
@@ -378,7 +393,8 @@ def check_section_c():
         except Exception as exc:
             record("C5", False, f"subprocess error: {exc}")
 
-        # ── C6: Assert second run output contains idempotency signal ──
+        # ── C6: Assert second run output contains "already patched" or "skip"
+        #        or "already" or zero-file count ──
         if result_c5 is not None:
             c6_out = result_c5.stdout + result_c5.stderr
             c6_lower = c6_out.lower()
@@ -402,7 +418,7 @@ def check_section_c():
         # ── C7: shutil.rmtree(tmpdir) ──
         try:
             shutil.rmtree(tmpdir)
-            tmpdir = None  # prevent double-cleanup
+            tmpdir = None  # prevent double-cleanup in finally
             record("C7", True, "cleaned up temp directory")
         except Exception as exc:
             record("C7", False, f"cleanup failed: {exc}")
@@ -421,6 +437,7 @@ def check_section_c():
 # ═══════════════════════════════════════════════════════════════════════════
 
 def main():
+    """Run all checks (A, B, C), print summary table, exit 0/1."""
     print("\n" + "=" * 70)
     print("  SECTION A: patch_cosmos.py static checks")
     print("=" * 70)
@@ -454,9 +471,16 @@ def main():
 
     print(f"\n  {'Check ID':<10} {'Result':<8}")
     print(f"  {'--------':<10} {'------':<8}")
-    for check_id in sorted(results.keys(),
-                           key=lambda x: (x[0], int(re.sub(r'[^0-9]', '', x[1:]) or '0'),
-                                          x)):
+
+    # Sort keys: by section letter, then numeric part, then alpha suffix
+    def sort_key(check_id):
+        letter = check_id[0]
+        rest = check_id[1:]
+        num = int(re.sub(r'[^0-9]', '', rest) or '0')
+        alpha = re.sub(r'[0-9]', '', rest)
+        return (letter, num, alpha)
+
+    for check_id in sorted(results.keys(), key=sort_key):
         status = "PASS" if results[check_id]["pass"] else "FAIL"
         print(f"  {check_id:<10} {status:<8}")
 
