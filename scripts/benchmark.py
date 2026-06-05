@@ -14,20 +14,29 @@ from run_inference import run_inference_single
 
 REQUIRED_TIMING_KEYS = ["model_loading", "preprocessing", "denoising", "postprocessing", "total"]
 
-_KEY_MAP = {"t_load": "model_loading", "t_preprocess": "preprocessing",
-            "t_denoise": "denoising", "t_postprocess": "postprocessing", "t_total": "total"}
+_KEY_MAP = {
+    "t_load": "model_loading",
+    "t_preprocess": "preprocessing",
+    "t_denoise": "denoising",
+    "t_postprocess": "postprocessing",
+    "t_total": "total",
+}
 
 
 def collect_system_info() -> dict:
-    info = {"gpu_name": torch.cuda.get_device_name(0),
-            "gpu_memory_gb": f"{torch.cuda.get_device_properties(0).total_mem / (1024**3):.1f}"}
+    info = {
+        "gpu_name": torch.cuda.get_device_name(0),
+        "gpu_memory_gb": f"{torch.cuda.get_device_properties(0).total_mem / (1024**3):.1f}",
+    }
     try:
         with open("/opt/rocm/.info/version") as f:
             info["rocm_version"] = f.read().strip()
     except Exception:
         info["rocm_version"] = "unknown"
     try:
-        out = subprocess.check_output(["rocm-smi", "--version"], stderr=subprocess.STDOUT, timeout=10)
+        out = subprocess.check_output(
+            ["rocm-smi", "--version"], stderr=subprocess.STDOUT, timeout=10,
+        )
         lines = out.decode().strip().splitlines()
         info["driver_version"] = lines[0].strip() if lines else "unknown"
     except Exception:
@@ -114,8 +123,10 @@ if __name__ == "__main__":
     if both_ok:
         generate_report(report_info, bf16_timings, fp16_timings, output_path=args.report_path)
     else:
-        generate_partial_report(report_info, bf16_timings, fp16_timings,
-                                error_messages=errors, output_path=args.report_path)
+        generate_partial_report(
+            report_info, bf16_timings, fp16_timings,
+            error_messages=errors, output_path=args.report_path,
+        )
 
     print("=" * 50)
     if bf16_timings is not None:
