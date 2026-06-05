@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a Markdown benchmark report from FP16 and BF16 Cosmos inference logs."""
+"""Generate a Markdown benchmark report from FP16 and BF16 Cosmos timing logs."""
 
 import argparse
 import json
@@ -18,52 +18,52 @@ SECTION_LABELS = {
 
 
 def parse_log(path, label):
-    """Parse a single log file and return (timings_dict, sysinfo_dict)."""
+    """Parse a timing log file and return (timings_dict, sysinfo_dict).
+
+    *timings* maps section name -> {"wall_s": float, "gpu_ms": float}.
+    *sysinfo* is the raw dict from SYSINFO_JSON (or None).
+    """
     if not os.path.isfile(path):
-        sys.exit("Error: {} log file does not exist: {}".format(label, path))
+        sys.exit(f"Error: {label} log file does not exist: {path}")
     try:
         with open(path, "r") as fh:
             lines = fh.readlines()
     except OSError as exc:
-        sys.exit("Error: cannot read {} log file {}: {}".format(label, path, exc))
+        sys.exit(f"Error: cannot read {label} log file {path}: {exc}")
 
     timings = {}
     sysinfo = None
 
     for line in lines:
-        line = line.rstrip("\n")
-        if line.startswith("TIMING_JSON: "):
-            payload = line[len("TIMING_JSON: "):]
+        stripped = line.strip()
+        if stripped.startswith("TIMING_JSON: "):
+            payload = stripped[len("TIMING_JSON: "):]
             obj = json.loads(payload)
             section = obj["section"]
             timings[section] = {
                 "wall_s": float(obj["wall_s"]),
                 "gpu_ms": float(obj["gpu_ms"]),
             }
-        elif line.startswith("SYSINFO_JSON: "):
-            payload = line[len("SYSINFO_JSON: "):]
+        elif stripped.startswith("SYSINFO_JSON: "):
+            payload = stripped[len("SYSINFO_JSON: "):]
             sysinfo = json.loads(payload)
 
     if len(timings) == 0:
-        sys.exit("Error: no TIMING_JSON lines found in {} log file: {}".format(label, path))
+        sys.exit(f"Error: no TIMING_JSON lines found in {label} log file {path}")
 
-    # Warn about missing sections and fill with zeros
     for sec in REQUIRED_SECTIONS:
         if sec not in timings:
             print(
-                "Warning: section '{}' missing from {} log; using 0.0".format(sec, label),
+                f"Warning: section '{sec}' missing from {label} log; using 0.0",
                 file=sys.stderr,
             )
             timings[sec] = {"wall_s": 0.0, "gpu_ms": 0.0}
-
-    if sysinfo is None:
-        sysinfo = _fallback_sysinfo()
 
     return timings, sysinfo
 
 
 def _fallback_sysinfo():
-    """Try to gather system info via torch; fall back to N/A."""
+    """Try to collect system info via torch; return dict with N/A fallbacks."""
     info = {
         "gpu": "N/A",
         "gpu_memory": "N/A",
@@ -77,147 +77,129 @@ def _fallback_sysinfo():
         if torch.cuda.is_available():
             info["gpu"] = torch.cuda.get_device_name(0)
             mem_bytes = torch.cuda.get_device_properties(0).total_mem
-            info["gpu_memory"] = "{:.1f} GB".format(mem_bytes / (1024 ** 3))
+            info["gpu_memory"] = f"{mem_bytes / (1024**3):.1f} GB"
         info["pytorch_version"] = torch.__version__
-        hip = getattr(torch.version, "hip", None)
-        if hip:
-            info["rocm_version"] = hip
+        hip_version = getattr(torch.version, "hip", None)
+        if hip_version:
+            info["rocm_version"] = hip_version
     except Exception:
         pass
     return info
 
 
+def _fmt(val):
+    """Format a float to 2 decimal places."""
+    return f"{val:.2f}"
+
+
+def _total(timings):
+    """Sum wall_s and gpu_ms across required sections."""
+    wall = sum(timings[s]["wall_s"] for s in REQUIRED_SECTIONS)
+    gpu = sum(timings[s]["gpu_ms"] for s in REQUIRED_SECTIONS)
+    return wall, gpu
+
+
 def _timing_table(timings):
-    """Return a Markdown table string for a single precision's timings."""
+    """Return a Markdown table string for one precision's timings."""
     lines = []
     lines.append("| Phase | Wall Time (s) | GPU Time (ms) |")
-    lines.append("|-------|---------------|---------------|")
-    total_wall = 0.0
-    total_gpu = 0.0
+    lines.append("|---|---|---|")
     for sec in REQUIRED_SECTIONS:
-        t = timings[sec]
-        total_wall += t["wall_s"]
-        total_gpu += t["gpu_ms"]
-        lines.append(
-            "| {} | {:.2f} | {:.2f} |".format(SECTION_LABELS[sec], t["wall_s"], t["gpu_ms"])
-        )
-    lines.append("| **Total** | **{:.2f}** | **{:.2f}** |".format(total_wall, total_gpu))
-    return "\n".join(lines), total_wall, total_gpu
+        label = SECTION_LABELS[sec]
+        w = timings[sec]["wall_s"]
+        g = timings[sec]["gpu_ms"]
+        lines.append(f"| {label} | {_fmt(w)} | {_fmt(g)} |")
+    total_w, total_g = _total(timings)
+    lines.append(f"| **Total** | {_fmt(total_w)} | {_fmt(total_g)} |")
+    return "\n".join(lines)
 
 
-def _total_wall(timings):
-    return sum(timings[s]["wall_s"] for s in REQUIRED_SECTIONS)
+def _winner(fp16_val, bf16_val):
+    """Return the label of the lower value."""
+    if fp16_val <= bf16_val:
+        return "FP16"
+    return "BF16"
 
 
 def generate_report(fp16_timings, bf16_timings, sysinfo, output_path):
-    """Compose the full Markdown report and write it to output_path."""
+    """Write the full Markdown report to *output_path*."""
     parts = []
 
     # 1. Title
-    parts.append("# Cosmos 2.5 Predict 14B — MI300X Benchmark Results")
-    parts.append("")
+    parts.append("# Cosmos 2.5 Predict 14B — MI300X Benchmark Results\n")
 
     # 2. System Information
-    parts.append("## System Information")
-    parts.append("")
+    parts.append("## System Information\n")
     parts.append("| Field | Value |")
-    parts.append("|-------|-------|")
-    parts.append("| GPU | {} |".format(sysinfo.get("gpu", "N/A")))
-    parts.append("| GPU Memory | {} |".format(sysinfo.get("gpu_memory", "N/A")))
-    parts.append("| ROCm Version | {} |".format(sysinfo.get("rocm_version", "N/A")))
-    parts.append("| PyTorch Version | {} |".format(sysinfo.get("pytorch_version", "N/A")))
-    parts.append("| Driver Version | {} |".format(sysinfo.get("driver_version", "N/A")))
-    parts.append("")
+    parts.append("|---|---|")
+    parts.append(f"| GPU | {sysinfo.get('gpu', 'N/A')} |")
+    parts.append(f"| GPU Memory | {sysinfo.get('gpu_memory', 'N/A')} |")
+    parts.append(f"| ROCm Version | {sysinfo.get('rocm_version', 'N/A')} |")
+    parts.append(f"| PyTorch Version | {sysinfo.get('pytorch_version', 'N/A')} |")
+    parts.append(f"| Driver Version | {sysinfo.get('driver_version', 'N/A')} |\n")
 
     # 3. Timing Results
-    parts.append("## Timing Results")
+    parts.append("## Timing Results\n")
+    parts.append("### FP16\n")
+    parts.append(_timing_table(fp16_timings))
     parts.append("")
-
-    parts.append("### FP16")
-    parts.append("")
-    fp16_table, fp16_total_wall, _ = _timing_table(fp16_timings)
-    parts.append(fp16_table)
-    parts.append("")
-
-    parts.append("### BF16")
-    parts.append("")
-    bf16_table, bf16_total_wall, _ = _timing_table(bf16_timings)
-    parts.append(bf16_table)
+    parts.append("### BF16\n")
+    parts.append(_timing_table(bf16_timings))
     parts.append("")
 
     # 4. Comparison
-    fp16_denoise = fp16_timings["denoising"]["wall_s"]
-    bf16_denoise = bf16_timings["denoising"]["wall_s"]
+    fp16_total_w, _ = _total(fp16_timings)
+    bf16_total_w, _ = _total(bf16_timings)
+    fp16_denoise_w = fp16_timings["denoising"]["wall_s"]
+    bf16_denoise_w = bf16_timings["denoising"]["wall_s"]
 
-    def winner(a, b):
-        if a < b:
-            return "FP16"
-        elif b < a:
-            return "BF16"
-        return "Tie"
-
-    parts.append("## Comparison")
-    parts.append("")
+    parts.append("## Comparison\n")
     parts.append("| Metric | FP16 | BF16 | Winner |")
-    parts.append("|--------|------|------|--------|")
+    parts.append("|---|---|---|---|")
     parts.append(
-        "| Total Wall Time (s) | {:.2f} | {:.2f} | {} |".format(
-            fp16_total_wall, bf16_total_wall, winner(fp16_total_wall, bf16_total_wall)
-        )
+        f"| Total Wall Time (s) | {_fmt(fp16_total_w)} | {_fmt(bf16_total_w)} "
+        f"| {_winner(fp16_total_w, bf16_total_w)} |"
     )
     parts.append(
-        "| Denoising Wall Time (s) | {:.2f} | {:.2f} | {} |".format(
-            fp16_denoise, bf16_denoise, winner(fp16_denoise, bf16_denoise)
-        )
+        f"| Denoising Wall Time (s) | {_fmt(fp16_denoise_w)} | {_fmt(bf16_denoise_w)} "
+        f"| {_winner(fp16_denoise_w, bf16_denoise_w)} |"
     )
     parts.append("")
 
     # 5. Recommendation
-    overall_winner = winner(fp16_total_wall, bf16_total_wall)
-    max_val = max(fp16_total_wall, bf16_total_wall)
-    if max_val > 0:
-        pct = abs(fp16_total_wall - bf16_total_wall) / max_val * 100
+    parts.append("## Recommendation\n")
+    faster = _winner(fp16_total_w, bf16_total_w)
+    max_total = max(fp16_total_w, bf16_total_w)
+    if max_total > 0:
+        pct = abs(fp16_total_w - bf16_total_w) / max_total * 100
     else:
         pct = 0.0
-
-    parts.append("## Recommendation")
-    parts.append("")
-    if overall_winner == "Tie":
-        parts.append(
-            "FP16 and BF16 show identical total wall time; neither is faster."
-        )
-    else:
-        parts.append(
-            "{} is faster overall by {:.1f}%.".format(overall_winner, pct)
-        )
-    parts.append("")
+    parts.append(
+        f"{faster} is faster overall by {pct:.1f}%.\n"
+    )
 
     # 6. Output Videos
-    parts.append("## Output Videos")
-    parts.append("")
-    parts.append("- cosmos_output_fp16.mp4")
-    parts.append("- cosmos_output_bf16.mp4")
-    parts.append("")
+    parts.append("## Output Videos\n")
+    parts.append("- `cosmos_output_fp16.mp4`")
+    parts.append("- `cosmos_output_bf16.mp4`\n")
 
     # 7. Notes
-    parts.append("## Notes")
-    parts.append("")
+    parts.append("## Notes\n")
     parts.append("- Transformer Engine replaced with pure PyTorch")
     parts.append("- Flash Attention adaptation")
-    parts.append("- ROCm compatibility shim")
-    parts.append("")
+    parts.append("- ROCm compatibility shim\n")
 
     report = "\n".join(parts)
 
     with open(output_path, "w") as fh:
         fh.write(report)
 
-    print("Report written to {}".format(output_path))
+    print(f"Report written to {output_path}")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Generate Cosmos benchmark report from FP16 and BF16 timing logs."
+        description="Generate Cosmos benchmark report from FP16/BF16 timing logs."
     )
     parser.add_argument("--fp16-log", required=True, help="Path to FP16 timing log file.")
     parser.add_argument("--bf16-log", required=True, help="Path to BF16 timing log file.")
@@ -231,8 +213,8 @@ def main():
     fp16_timings, fp16_sysinfo = parse_log(args.fp16_log, "FP16")
     bf16_timings, bf16_sysinfo = parse_log(args.bf16_log, "BF16")
 
-    # Prefer sysinfo from fp16 log; fall back to bf16
-    sysinfo = fp16_sysinfo if fp16_sysinfo else bf16_sysinfo
+    # Prefer FP16 sysinfo, then BF16, then fallback
+    sysinfo = fp16_sysinfo or bf16_sysinfo or _fallback_sysinfo()
 
     generate_report(fp16_timings, bf16_timings, sysinfo, args.output)
 
