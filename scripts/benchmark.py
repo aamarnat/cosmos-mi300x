@@ -4,10 +4,17 @@ scripts/benchmark.py
 Main entry point for the Cosmos 14B MI300X benchmark.
 
 Orchestrates:
-  1. System info collection
-  2. BF16 inference run (timed)
-  3. FP16 inference run (timed)
-  4. Report generation (full or partial)
+  1. System info collection  (GPU, ROCm, driver, PyTorch, Python)
+  2. Test image generation   (synthetic 1024×1024 scene)
+  3. BF16 inference run      (timed, four phases)
+  4. FP16 inference run      (timed, four phases)
+  5. Markdown report generation (full or partial)
+
+Imports
+-------
+- ``from report_generator import generate_report, generate_partial_report``
+- ``run_inference_single`` from ``run_inference`` (try/import pattern)
+- ``generate_test_image`` from ``generate_test_image`` (try/import pattern)
 
 Usage
 -----
@@ -22,7 +29,14 @@ Usage
 Exit codes
 ----------
   0 — both BF16 and FP16 runs succeeded
-  1 — one or both runs failed (report is still written before exit)
+  1 — one or both runs failed, or torch.cuda is unavailable
+      (the report is still written before exit)
+
+Output files produced
+---------------------
+- ``cosmos_benchmark_results.md``        (via report_generator)
+- ``output/cosmos_output_bf16.mp4``      (produced by run_inference)
+- ``output/cosmos_output_fp16.mp4``      (produced by run_inference)
 """
 
 from __future__ import annotations
@@ -54,15 +68,14 @@ _REQUIRED_TIMING_KEYS: tuple[str, ...] = (
 def collect_system_info() -> dict:
     """Collect GPU, ROCm, driver, PyTorch, and Python version information.
 
-    Returns a dict with keys:
+    Returns a dict with keys::
+
         gpu_name, gpu_memory, rocm_version, driver_version,
         pytorch_version, python_version, rocm_arch
 
-    Never raises — each sub-collection is wrapped in try/except so partial
+    Never raises — every sub-collection is wrapped in try/except so partial
     information is still returned even when some sources are unavailable.
     """
-    import torch  # imported inside so CUDA check happens first
-
     info: dict = {
         "gpu_name": "N/A",
         "gpu_memory": "N/A",
@@ -81,18 +94,22 @@ def collect_system_info() -> dict:
 
     # ---- PyTorch version ------------------------------------------------------
     try:
+        import torch
+
         info["pytorch_version"] = torch.__version__
     except Exception as exc:
         info["pytorch_version"] = f"error: {exc}"
 
-    # ---- ROCm architecture (env var) -----------------------------------------
+    # ---- ROCm architecture (env var, defaults to gfx942) ----------------------
     try:
         info["rocm_arch"] = os.environ.get("PYTORCH_ROCM_ARCH", "gfx942")
     except Exception as exc:
         info["rocm_arch"] = f"error: {exc}"
 
-    # ---- GPU info (requires CUDA/ROCm device) ---------------------------------
+    # ---- GPU name and memory (requires CUDA/ROCm device) ----------------------
     try:
+        import torch
+
         if torch.cuda.is_available():
             info["gpu_name"] = torch.cuda.get_device_name(0)
             total_mem_bytes = torch.cuda.get_device_properties(0).total_memory
@@ -124,16 +141,21 @@ def collect_system_info() -> dict:
                 text=True,
                 timeout=15,
             )
-            for line in result.stdout.splitlines():
-                if "ROCm" in line and "version" in line.lower():
-                    info["rocm_version"] = line.strip()
-                    break
-        except (FileNotFoundError, subprocess.TimeoutExpired, OSError, Exception):
-            pass  # rocminfo not available — leave as N/A
+            if result.returncode == 0:
+                for line in result.stdout.splitlines():
+                    if "ROCm" in line and "version" in line.lower():
+                        info["rocm_version"] = line.strip()
+                        break
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            pass  # rocminfo not available — try next strategy
+        except Exception:
+            pass
 
     # Strategy C: fall back to torch.version.hip
     if info["rocm_version"] == "N/A":
         try:
+            import torch
+
             hip_version = getattr(torch.version, "hip", None)
             if hip_version:
                 info["rocm_version"] = hip_version
@@ -150,22 +172,35 @@ def collect_system_info() -> dict:
             timeout=15,
         )
         if result.returncode == 0 and result.stdout.strip():
-            info["driver_version"] = result.stdout.strip().splitlines()[0]
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError, Exception):
+            # Parse the first non-empty line from rocm-smi output
+            for line in result.stdout.strip().splitlines():
+                stripped = line.strip()
+                if stripped:
+                    info["driver_version"] = stripped
+                    break
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         pass  # rocm-smi not available — try next strategy
+    except Exception:
+        pass
 
     # Strategy B: nvidia-smi (CUDA environments)
     if info["driver_version"] == "N/A":
         try:
             result = subprocess.run(
-                ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                [
+                    "nvidia-smi",
+                    "--query-gpu=driver_version",
+                    "--format=csv,noheader",
+                ],
                 capture_output=True,
                 text=True,
                 timeout=15,
             )
             if result.returncode == 0 and result.stdout.strip():
                 info["driver_version"] = result.stdout.strip().splitlines()[0]
-        except (FileNotFoundError, subprocess.TimeoutExpired, OSError, Exception):
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            pass
+        except Exception:
             pass
 
     return info
@@ -176,10 +211,22 @@ def collect_system_info() -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _validate_timings(timings: dict, precision_label: str) -> list[str]:
+def _validate_timings(timings: object, precision_label: str) -> list[str]:
     """Validate that *timings* contains all required keys with positive floats.
 
-    Returns a list of error strings (empty list means valid).
+    Parameters
+    ----------
+    timings
+        The object returned by ``run_inference`` — expected to be a dict with
+        keys ``model_loading``, ``preprocessing``, ``denoising``,
+        ``postprocessing``, ``total``, each mapping to a positive float.
+    precision_label
+        A human-readable label (e.g. ``'BF16'``) used in error messages.
+
+    Returns
+    -------
+    list[str]
+        A list of error strings.  An empty list means the timings are valid.
     """
     errors: list[str] = []
 
@@ -218,13 +265,15 @@ def _validate_timings(timings: dict, precision_label: str) -> list[str]:
 
 
 def _to_report_timings(raw: dict) -> dict:
-    """Map the keys returned by run_inference_single to the keys expected by
-    report_generator.
+    """Map the keys returned by ``run_inference_single`` to the keys expected
+    by ``report_generator``.
 
-    run_inference_single returns:
+    ``run_inference_single`` returns::
+
         t_load, t_preprocess, t_denoise, t_postprocess, t_total
 
-    report_generator expects:
+    ``report_generator`` expects::
+
         model_loading, preprocessing, denoising, postprocessing, total
     """
     return {
@@ -242,14 +291,27 @@ def _to_report_timings(raw: dict) -> dict:
 
 
 def _import_run_inference():
-    """Import run_inference_single from run_inference (or run_inference module).
+    """Import ``run_inference_single`` from the ``run_inference`` module.
 
-    Returns the callable or raises ImportError with a helpful message.
+    Uses a try/import pattern: first tries a direct import (works when
+    ``scripts/`` is on ``sys.path``), then falls back to
+    ``importlib.import_module('scripts.run_inference')``.
+
+    Returns
+    -------
+    callable
+        The ``run_inference_single`` function.
+
+    Raises
+    ------
+    ImportError
+        If the function cannot be found anywhere.
     """
     # The canonical location is scripts/run_inference.py, importable as
     # 'run_inference' when scripts/ is on sys.path.
     try:
         from run_inference import run_inference_single  # type: ignore
+
         return run_inference_single
     except ImportError:
         pass
@@ -257,6 +319,7 @@ def _import_run_inference():
     # Fallback: try the module name with full package path.
     try:
         import importlib
+
         mod = importlib.import_module("scripts.run_inference")
         return mod.run_inference_single  # type: ignore[attr-defined]
     except (ImportError, AttributeError):
@@ -270,18 +333,30 @@ def _import_run_inference():
 
 
 def _import_generate_test_image():
-    """Import generate_test_image from generate_test_image module.
+    """Import ``generate_test_image`` from the ``generate_test_image`` module.
 
-    Returns the callable or raises ImportError.
+    Uses the same try/import pattern as :func:`_import_run_inference`.
+
+    Returns
+    -------
+    callable
+        The ``generate_test_image`` function.
+
+    Raises
+    ------
+    ImportError
+        If the function cannot be found anywhere.
     """
     try:
         from generate_test_image import generate_test_image  # type: ignore
+
         return generate_test_image
     except ImportError:
         pass
 
     try:
         import importlib
+
         mod = importlib.import_module("scripts.generate_test_image")
         return mod.generate_test_image  # type: ignore[attr-defined]
     except (ImportError, AttributeError):
@@ -289,8 +364,8 @@ def _import_generate_test_image():
 
     raise ImportError(
         "Could not import 'generate_test_image' from 'generate_test_image' or "
-        "'scripts.generate_test_image'. Make sure scripts/generate_test_image.py "
-        "is present and scripts/ is on sys.path."
+        "'scripts.generate_test_image'. Make sure "
+        "scripts/generate_test_image.py is present and scripts/ is on sys.path."
     )
 
 
@@ -307,7 +382,30 @@ def _make_inference_args(
     cosmos_src: str,
     checkpoint_dir: str,
 ) -> argparse.Namespace:
-    """Build the argparse.Namespace that run_inference_single expects."""
+    """Build the ``argparse.Namespace`` that ``run_inference_single`` expects.
+
+    Parameters
+    ----------
+    image_path : str
+        Path to the input PNG image.
+    output_dir : str
+        Directory for output MP4 files.
+    num_frames : int
+        Number of video frames to generate.
+    dt : float
+        Diffusion time-step parameter.
+    cosmos_src : str
+        Path to Cosmos source code checkout.
+    checkpoint_dir : str
+        Path to local model checkpoints.
+
+    Returns
+    -------
+    argparse.Namespace
+        A namespace with attributes: ``image``, ``output_dir``,
+        ``num_frames``, ``dt``, ``cosmos_src``, ``checkpoint_dir``,
+        ``precision``.
+    """
     ns = argparse.Namespace()
     ns.image = image_path
     ns.output_dir = output_dir
@@ -325,6 +423,8 @@ def _make_inference_args(
 
 
 def main() -> None:
+    """Main entry point: parse CLI args, run both precisions, generate report."""
+
     # ------------------------------------------------------------------ #
     # CLI arguments
     # ------------------------------------------------------------------ #
@@ -374,7 +474,7 @@ def main() -> None:
         sys.path.insert(0, _scripts_dir)
 
     # ------------------------------------------------------------------ #
-    # Guard: verify torch.cuda is available before doing anything else.
+    # Guard: verify torch is installed and torch.cuda is available.
     # ------------------------------------------------------------------ #
     try:
         import torch
@@ -390,16 +490,20 @@ def main() -> None:
         print(
             "ERROR: torch.cuda is not available. "
             "This benchmark requires a ROCm-capable AMD GPU (e.g. MI300X). "
-            "Ensure the correct ROCm-enabled PyTorch is installed and a GPU is visible.",
+            "Ensure the correct ROCm-enabled PyTorch is installed and a GPU "
+            "is visible.",
             file=sys.stderr,
         )
         sys.exit(1)
 
     # ------------------------------------------------------------------ #
-    # Import report generators
+    # Import report generators (from subtask 1)
     # ------------------------------------------------------------------ #
     try:
-        from report_generator import generate_report, generate_partial_report  # type: ignore
+        from report_generator import (  # type: ignore
+            generate_partial_report,
+            generate_report,
+        )
     except ImportError as exc:
         print(
             f"ERROR: Could not import report_generator: {exc}",
@@ -407,9 +511,9 @@ def main() -> None:
         )
         sys.exit(1)
 
-    # ------------------------------------------------------------------ #
+    # ================================================================== #
     # Step 1 — Collect system info
-    # ------------------------------------------------------------------ #
+    # ================================================================== #
     print("Collecting system info...")
     system_info = collect_system_info()
     print("[system info]")
@@ -417,9 +521,9 @@ def main() -> None:
         print(f"  {k}: {v}")
     print()
 
-    # ------------------------------------------------------------------ #
+    # ================================================================== #
     # Step 2 — Generate test input image
-    # ------------------------------------------------------------------ #
+    # ================================================================== #
     print("Generating test input image...")
     try:
         _gen_img_fn = _import_generate_test_image()
@@ -444,9 +548,9 @@ def main() -> None:
             )
             sys.exit(1)
 
-    # ------------------------------------------------------------------ #
+    # ================================================================== #
     # Import run_inference_single
-    # ------------------------------------------------------------------ #
+    # ================================================================== #
     try:
         run_inference_single = _import_run_inference()
     except ImportError as exc:
@@ -466,26 +570,32 @@ def main() -> None:
     # Ensure output directory exists.
     os.makedirs(args.output_dir, exist_ok=True)
 
-    # ------------------------------------------------------------------ #
-    # Step 3 — Run BF16 inference
-    # ------------------------------------------------------------------ #
-    print("Running BF16 inference...")
+    # Initialise timing placeholders and error accumulator.
     bf16_timings: dict | None = None
+    fp16_timings: dict | None = None
     errors: list[str] = []
 
+    # ================================================================== #
+    # Step 3 — Run BF16 inference
+    # ================================================================== #
+    print("Running BF16 inference...")
     try:
         raw_bf16 = run_inference_single(inference_args, "bf16")
+
+        # Map run_inference_single keys to report_generator keys.
         mapped_bf16 = _to_report_timings(raw_bf16)
+
+        # CRITICAL: validate that all timing values are present and positive.
+        # This script must NOT fabricate or hardcode any timing values.
         validation_errors = _validate_timings(mapped_bf16, "BF16")
         if validation_errors:
             for ve in validation_errors:
                 print(f"  VALIDATION ERROR: {ve}", file=sys.stderr)
                 errors.append(ve)
+            # Treat invalid timings as a failure — do NOT use them.
         else:
             bf16_timings = mapped_bf16
-            print(
-                f"  BF16 done — total: {bf16_timings['total']:.1f}s"
-            )
+            print(f"  BF16 done — total: {bf16_timings['total']:.1f}s")
     except Exception as exc:
         err_msg = f"BF16 Error: {type(exc).__name__}: {exc}"
         print(f"  FAILED: {err_msg}", file=sys.stderr)
@@ -494,25 +604,26 @@ def main() -> None:
 
     print()
 
-    # ------------------------------------------------------------------ #
+    # ================================================================== #
     # Step 4 — Run FP16 inference
-    # ------------------------------------------------------------------ #
+    # ================================================================== #
     print("Running FP16 inference...")
-    fp16_timings: dict | None = None
-
     try:
         raw_fp16 = run_inference_single(inference_args, "fp16")
+
+        # Map run_inference_single keys to report_generator keys.
         mapped_fp16 = _to_report_timings(raw_fp16)
+
+        # CRITICAL: validate that all timing values are present and positive.
         validation_errors = _validate_timings(mapped_fp16, "FP16")
         if validation_errors:
             for ve in validation_errors:
                 print(f"  VALIDATION ERROR: {ve}", file=sys.stderr)
                 errors.append(ve)
+            # Treat invalid timings as a failure — do NOT use them.
         else:
             fp16_timings = mapped_fp16
-            print(
-                f"  FP16 done — total: {fp16_timings['total']:.1f}s"
-            )
+            print(f"  FP16 done — total: {fp16_timings['total']:.1f}s")
     except Exception as exc:
         err_msg = f"FP16 Error: {type(exc).__name__}: {exc}"
         print(f"  FAILED: {err_msg}", file=sys.stderr)
@@ -521,9 +632,9 @@ def main() -> None:
 
     print()
 
-    # ------------------------------------------------------------------ #
+    # ================================================================== #
     # Step 5 — Generate report (BEFORE exit, even on failure)
-    # ------------------------------------------------------------------ #
+    # ================================================================== #
     print("Generating report...")
     both_succeeded = (bf16_timings is not None) and (fp16_timings is not None)
 
@@ -552,9 +663,9 @@ def main() -> None:
         traceback.print_exc()
         report_path = args.report_path  # best-effort path for summary
 
-    # ------------------------------------------------------------------ #
+    # ================================================================== #
     # Step 6 — Print summary to stdout
-    # ------------------------------------------------------------------ #
+    # ================================================================== #
     print("=" * 60)
     print("BENCHMARK SUMMARY")
     print("=" * 60)
@@ -570,14 +681,19 @@ def main() -> None:
         print("  FP16            : FAILED")
 
     if both_succeeded:
-        bf16_total = bf16_timings["total"]  # type: ignore[index]
-        fp16_total = fp16_timings["total"]  # type: ignore[index]
+        assert bf16_timings is not None  # for type checker
+        assert fp16_timings is not None
+        bf16_total = bf16_timings["total"]
+        fp16_total = fp16_timings["total"]
         if bf16_total <= fp16_total:
             winner = "BF16"
-            speedup_pct = abs(bf16_total - fp16_total) / max(bf16_total, fp16_total) * 100
         else:
             winner = "FP16"
-            speedup_pct = abs(bf16_total - fp16_total) / max(bf16_total, fp16_total) * 100
+        speedup_pct = (
+            abs(bf16_total - fp16_total)
+            / max(bf16_total, fp16_total)
+            * 100
+        )
         print(f"  Winner          : {winner} ({speedup_pct:.1f}% faster)")
 
     if errors:
@@ -588,9 +704,9 @@ def main() -> None:
     print(f"  Report          : {report_path}")
     print("=" * 60)
 
-    # ------------------------------------------------------------------ #
+    # ================================================================== #
     # Step 7 — Exit code
-    # ------------------------------------------------------------------ #
+    # ================================================================== #
     if both_succeeded:
         sys.exit(0)
     else:
