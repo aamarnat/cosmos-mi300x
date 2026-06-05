@@ -1,0 +1,24 @@
+FROM rocm/pytorch:rocm6.2_ubuntu22.04_py3.10_pytorch_release_2.3.0
+
+ENV ROCR_VISIBLE_DEVICES=0 \
+    HSA_FORCE_FINE_GRAIN_PCIE=1 \
+    HF_HOME=/workspace/hf_cache \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        libgl1 \
+        libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --upgrade pip
+
+RUN pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/rocm6.2
+
+RUN pip install --no-cache-dir diffusers transformers accelerate huggingface_hub
+
+RUN pip install --no-cache-dir "imageio[ffmpeg]" imageio-ffmpeg pillow numpy
+
+RUN pip install --no-cache-dir sentencepiece protobuf
+
+WORKDIR /workspace
