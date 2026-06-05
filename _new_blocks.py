@@ -40,7 +40,7 @@ def inject_cosmos_shims():
 #            from cosmos1.models.diffusion import CosmosDiffusionModel
 #            model = CosmosDiffusionModel.from_pretrained(args.model_path, torch_dtype=dtype)
 #            model = model.to(device).eval()
-#            from cosmos1.models.autoregressor import CosmosVAE
+#            from cosmos1.models.autoencoder import CosmosVAE
 #            vae = CosmosVAE.from_pretrained(args.model_path, torch_dtype=dtype)
 #            vae = vae.to(device).eval()
 #            logging.info('Cosmos model loaded successfully')
