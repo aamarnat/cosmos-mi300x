@@ -1,112 +1,90 @@
 #!/usr/bin/env bash
-# =============================================================================
-# scripts/setup_environment.sh
-#
-# In-container setup script for Cosmos on AMD MI300X (gfx942 / ROCm 6.2).
-#
-# What this script does, in order:
-#   1. Clones the NVIDIA/Cosmos repository at a pinned commit SHA (idempotent).
-#   2. Installs Cosmos Python requirements, excluding the three NVIDIA-specific
-#      packages that are incompatible with ROCm:
-#        • transformer_engine  (replaced by torch.nn equivalents via patches/)
-#        • flash_attn          (replaced by torch.nn.functional.scaled_dot_product_attention)
-#        • apex                (replaced by torch.nn.LayerNorm / manual RMSNorm)
-#   3. Installs Cosmos itself as an editable package (no-deps).
-#   4. Applies the ROCm compatibility patches from /workspace/patches/.
-#
-# Idempotency guarantee:
-#   Running this script more than once in the same container will succeed
-#   without errors — each step checks whether work is already done before
-#   repeating it.
-#
-# Usage (inside the container):
-#   bash /workspace/scripts/setup_environment.sh
-# =============================================================================
+# scripts/setup_environment.sh — Cosmos environment setup for ROCm/MI300X
+# This script is idempotent: safe to run multiple times.
+# Make executable with: chmod +x scripts/setup_environment.sh
 set -euo pipefail
 
-# -----------------------------------------------------------------------------
-# Pinned versions / paths — all hardcoded; do NOT parameterise these from the
-# environment so that the environment is fully reproducible.
-# -----------------------------------------------------------------------------
-
-# git SHA from the NVIDIA/Cosmos main branch (pinned 2025-05-28).
-COSMOS_COMMIT_SHA="6a8d54406296d1abe35a8547f1a7694aedae3e57"
-
+# ---------------------------------------------------------------------------
+# Pinned configuration variables
+# ---------------------------------------------------------------------------
+COSMOS_COMMIT_SHA="aec264da48b53cac7b88e53e7703a5ad3e05a1e7"
 COSMOS_REPO="https://github.com/NVIDIA/Cosmos"
 COSMOS_DIR="/workspace/cosmos_src"
+PATCHES_DIR="/workspace/patches"
 
-PATCHES_SCRIPT="/workspace/patches/apply_all_patches.py"
-
-# -----------------------------------------------------------------------------
-# Step 1 — Clone the Cosmos repository (idempotent)
-# -----------------------------------------------------------------------------
-echo "──────────────────────────────────────────────────────────────"
-echo "Step 1/4 · Cloning NVIDIA/Cosmos @ ${COSMOS_COMMIT_SHA}"
-echo "──────────────────────────────────────────────────────────────"
+# ---------------------------------------------------------------------------
+# Section 3 — Idempotent clone + checkout
+# ---------------------------------------------------------------------------
+echo "── Step 1/4: Clone Cosmos repository ──"
 
 if [ ! -d "${COSMOS_DIR}/.git" ]; then
-    echo "→ Cloning ${COSMOS_REPO} into ${COSMOS_DIR} …"
+    echo "Cloning ${COSMOS_REPO} into ${COSMOS_DIR} ..."
     git clone "${COSMOS_REPO}" "${COSMOS_DIR}"
 else
-    echo "→ Cosmos repo already cloned, skipping clone."
+    echo "Cosmos repo already cloned at ${COSMOS_DIR}, skipping clone."
 fi
 
 cd "${COSMOS_DIR}"
+
+# Fetch latest refs so the pinned SHA is available even if the initial clone
+# was shallow or outdated.
 git fetch origin
 git checkout "${COSMOS_COMMIT_SHA}"
-echo "✓ Cosmos source pinned to ${COSMOS_COMMIT_SHA}"
 
-# -----------------------------------------------------------------------------
-# Step 2 — Install Python requirements (skip excluded NVIDIA packages)
-# -----------------------------------------------------------------------------
+echo "Cosmos repo pinned to ${COSMOS_COMMIT_SHA}"
+
+# ---------------------------------------------------------------------------
+# Section 4 — Filtered pip install from requirements.txt
+#
+# We exclude three packages that are CUDA-only and incompatible with ROCm:
+#   • transformer_engine — NVIDIA-proprietary FP8 transformer kernels
+#   • flash_attn         — CUDA-only FlashAttention; replaced by
+#                          torch.nn.functional.scaled_dot_product_attention
+#   • apex               — NVIDIA fused optimizers/normalization; replaced by
+#                          torch.nn.LayerNorm and manual RMSNorm
+# ---------------------------------------------------------------------------
 echo ""
-echo "──────────────────────────────────────────────────────────────"
-echo "Step 2/4 · Installing Python requirements (filtered)"
-echo "──────────────────────────────────────────────────────────────"
+echo "── Step 2/4: Install Python requirements (filtered) ──"
 
-REQUIREMENTS_FILE="${COSMOS_DIR}/requirements.txt"
+grep -v -i -E 'transformer_engine|flash_attn|apex' "${COSMOS_DIR}/requirements.txt" \
+    | pip install --no-cache-dir -r /dev/stdin
 
-if [ ! -f "${REQUIREMENTS_FILE}" ]; then
-    echo "WARNING: ${REQUIREMENTS_FILE} not found — skipping filtered install."
-else
-    echo "→ Installing requirements (excluding transformer_engine, flash_attn, apex) …"
-    grep -v -i -E 'transformer_engine|flash_attn|apex' "${REQUIREMENTS_FILE}" \
-        | pip install --no-cache-dir -r /dev/stdin
-    echo "✓ Requirements installed."
+echo "Filtered requirements installed."
+
+# ---------------------------------------------------------------------------
+# Section 5 — Editable install of Cosmos
+#
+# --no-deps is critical: without it pip would resolve Cosmos's own dependency
+# list and pull back the excluded CUDA-only packages (transformer_engine,
+# flash_attn, apex) that we just filtered out above.
+# ---------------------------------------------------------------------------
+echo ""
+echo "── Step 3/4: Editable install of Cosmos (--no-deps) ──"
+
+pip install --no-cache-dir --no-deps -e "${COSMOS_DIR}"
+
+echo "Cosmos installed in editable mode."
+
+# ---------------------------------------------------------------------------
+# Section 6 — Apply ROCm patches
+# ---------------------------------------------------------------------------
+echo ""
+echo "── Step 4/4: Apply ROCm compatibility patches ──"
+
+if [ ! -f "${PATCHES_DIR}/apply_all_patches.py" ]; then
+    echo "ERROR: ${PATCHES_DIR}/apply_all_patches.py not found."
+    echo "Cannot proceed without the ROCm patch script."
+    exit 1
 fi
 
-# -----------------------------------------------------------------------------
-# Step 3 — Editable install of Cosmos itself
-# -----------------------------------------------------------------------------
+python "${PATCHES_DIR}/apply_all_patches.py" --cosmos-src "${COSMOS_DIR}"
+
+echo "ROCm patches applied successfully."
+
+# ---------------------------------------------------------------------------
+# Section 7 — Confirmation
+# ---------------------------------------------------------------------------
 echo ""
-echo "──────────────────────────────────────────────────────────────"
-echo "Step 3/4 · Editable install of Cosmos (no-deps)"
-echo "──────────────────────────────────────────────────────────────"
-
-# --no-deps prevents pip from pulling back the excluded packages (e.g. if
-# Cosmos declares flash_attn as a hard dependency in its setup.py/pyproject).
-pip install --no-cache-dir -e "${COSMOS_DIR}" --no-deps
-echo "✓ Cosmos installed in editable mode."
-
-# -----------------------------------------------------------------------------
-# Step 4 — Apply ROCm compatibility patches
-# -----------------------------------------------------------------------------
-echo ""
-echo "──────────────────────────────────────────────────────────────"
-echo "Step 4/4 · Applying ROCm patches"
-echo "──────────────────────────────────────────────────────────────"
-
-if [ ! -f "${PATCHES_SCRIPT}" ]; then
-    echo "WARNING: ${PATCHES_SCRIPT} not found — skipping patch application."
-    echo "         Ensure the container was built with the patches/ directory copied in."
-else
-    echo "→ Running ${PATCHES_SCRIPT} …"
-    python "${PATCHES_SCRIPT}" --cosmos-src "${COSMOS_DIR}"
-    echo "✓ ROCm patches applied."
-fi
-
-# -----------------------------------------------------------------------------
-# Done
-# -----------------------------------------------------------------------------
-echo ""
+echo "============================================"
 echo "✅ Cosmos environment ready for MI300X"
+echo "============================================"
