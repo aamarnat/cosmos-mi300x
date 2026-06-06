@@ -1,132 +1,107 @@
-"""
-generate_input.py
-
-Generates a synthetic test image of a ball on a table for use as the
-conditioning input to the Cosmos pipeline.
-
-Output: /workspace/output/input_image.png
-Dependencies: Pillow (PIL), os, pathlib (stdlib only)
-"""
+#!/usr/bin/env python3
+"""Generate a synthetic test image of a ball on a table for Cosmos pipeline input."""
 
 import os
-from pathlib import Path
-
 from PIL import Image, ImageDraw, ImageFilter
 
-# ---------------------------------------------------------------------------
-# Output setup
-# ---------------------------------------------------------------------------
-OUTPUT_DIR = Path("/workspace/output")
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-OUTPUT_PATH = OUTPUT_DIR / "input_image.png"
+def main():
+    # --- Output setup ---
+    output_dir = "/workspace/output"
+    os.makedirs(output_dir, exist_ok=True)
+    output_path = os.path.join(output_dir, "input_image.png")
 
-# ---------------------------------------------------------------------------
-# Canvas dimensions  (1280 × 704 — standard Cosmos input, 16:9 compatible)
-# ---------------------------------------------------------------------------
-W, H = 1280, 704
+    # --- Image canvas ---
+    width, height = 1280, 704
+    bg_color = (0xD0, 0xD0, 0xD0)  # light gray
+    img = Image.new("RGBA", (width, height), bg_color + (255,))
 
-# ---------------------------------------------------------------------------
-# Colour palette
-# ---------------------------------------------------------------------------
-BG_COLOR          = "#D0D0D0"   # light-gray background
-TABLE_COLOR       = "#8B6914"   # brown table surface
-TABLE_SPEC_COLOR  = "#A08028"   # lighter specular / wood-grain highlight
-SHADOW_COLOR      = (20, 10, 0, 140)   # RGBA – dark, semi-transparent
-BALL_COLOR        = "#CC2222"   # red ball
-BALL_SPEC_COLOR   = "#FF8888"   # lighter specular highlight on ball
+    draw = ImageDraw.Draw(img)
 
-# ---------------------------------------------------------------------------
-# Geometry
-# ---------------------------------------------------------------------------
-TABLE_TOP_Y   = int(H * 0.65)   # ≈ 458 px  — top edge of table
-BALL_RADIUS   = 70              # px
-BALL_CENTER_X = W // 2          # horizontally centred
-BALL_CENTER_Y = TABLE_TOP_Y - BALL_RADIUS  # ball sits on the table surface
+    # --- Table surface ---
+    table_top_y = 458
+    table_color = (0x8B, 0x69, 0x14)  # brown
+    draw.rectangle([0, table_top_y, width, height], fill=table_color + (255,))
 
-# ---------------------------------------------------------------------------
-# 1. Create main canvas
-# ---------------------------------------------------------------------------
-img = Image.new("RGB", (W, H), BG_COLOR)
-draw = ImageDraw.Draw(img)
+    # Specular highlight on table surface (lighter ellipse for wood grain / reflection)
+    spec_table_color = (0xA0, 0x80, 0x28)
+    spec_cx, spec_cy = width // 2, (table_top_y + height) // 2
+    spec_rx, spec_ry = 320, 60
+    draw.ellipse(
+        [spec_cx - spec_rx, spec_cy - spec_ry, spec_cx + spec_rx, spec_cy + spec_ry],
+        fill=spec_table_color + (255,),
+    )
 
-# ---------------------------------------------------------------------------
-# 2. Table surface  (brown rectangle – bottom ~35 % of canvas)
-# ---------------------------------------------------------------------------
-draw.rectangle([(0, TABLE_TOP_Y), (W - 1, H - 1)], fill=TABLE_COLOR)
+    # --- Ball parameters ---
+    ball_radius = 70
+    ball_cx = width // 2
+    ball_cy = table_top_y - ball_radius  # bottom of ball touches table top edge
 
-# Specular / wood-grain highlight — a wide, short ellipse near the table top
-spec_cx, spec_cy = W // 2, TABLE_TOP_Y + 40
-spec_rx, spec_ry = 420, 22
-draw.ellipse(
-    [
-        (spec_cx - spec_rx, spec_cy - spec_ry),
-        (spec_cx + spec_rx, spec_cy + spec_ry),
-    ],
-    fill=TABLE_SPEC_COLOR,
-)
+    # --- Shadow (soft, semi-transparent, beneath the ball on the table) ---
+    shadow_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    shadow_draw = ImageDraw.Draw(shadow_layer)
 
-# ---------------------------------------------------------------------------
-# 3. Soft shadow beneath the ball
-#    Strategy: paint a dark ellipse on a transparent RGBA layer, blur it,
-#    then alpha-composite it onto the main image.
-# ---------------------------------------------------------------------------
-shadow_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-shadow_draw  = ImageDraw.Draw(shadow_layer)
+    shadow_cx = ball_cx
+    shadow_cy = table_top_y + 8  # just below the table top edge
+    shadow_rx = int(ball_radius * 1.3)
+    shadow_ry = int(ball_radius * 0.35)
+    shadow_color = (30, 20, 10, 140)  # dark with reduced opacity
 
-# Shadow ellipse — wider than the ball, centered where ball meets table
-sh_cx, sh_cy = BALL_CENTER_X, TABLE_TOP_Y + 10
-sh_rx, sh_ry = BALL_RADIUS + 28, 18
-shadow_draw.ellipse(
-    [
-        (sh_cx - sh_rx, sh_cy - sh_ry),
-        (sh_cx + sh_rx, sh_cy + sh_ry),
-    ],
-    fill=SHADOW_COLOR,
-)
+    shadow_draw.ellipse(
+        [shadow_cx - shadow_rx, shadow_cy - shadow_ry,
+         shadow_cx + shadow_rx, shadow_cy + shadow_ry],
+        fill=shadow_color,
+    )
 
-# Gaussian blur for soft, diffuse shadow
-shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=14))
+    # Apply gaussian blur for softness
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=12))
 
-# Composite shadow onto main image
-img = Image.alpha_composite(img.convert("RGBA"), shadow_layer).convert("RGB")
+    # Composite shadow onto main image
+    img = Image.alpha_composite(img, shadow_layer)
 
-# Re-acquire draw handle after mode conversion
-draw = ImageDraw.Draw(img)
+    # Need a fresh draw handle after composite
+    draw = ImageDraw.Draw(img)
 
-# ---------------------------------------------------------------------------
-# 4. Ball  (red circle sitting on the table)
-# ---------------------------------------------------------------------------
-bx, by = BALL_CENTER_X, BALL_CENTER_Y
-draw.ellipse(
-    [
-        (bx - BALL_RADIUS, by - BALL_RADIUS),
-        (bx + BALL_RADIUS, by + BALL_RADIUS),
-    ],
-    fill=BALL_COLOR,
-)
+    # --- Ball ---
+    ball_color = (0xCC, 0x22, 0x22, 255)  # red
+    draw.ellipse(
+        [ball_cx - ball_radius, ball_cy - ball_radius,
+         ball_cx + ball_radius, ball_cy + ball_radius],
+        fill=ball_color,
+    )
 
-# ---------------------------------------------------------------------------
-# 5. Ball specular highlight  (smaller, lighter circle offset up-left)
-# ---------------------------------------------------------------------------
-spec_offset_x = -BALL_RADIUS // 3   # shift left
-spec_offset_y = -BALL_RADIUS // 3   # shift up
-spec_radius   = BALL_RADIUS // 3    # ~23 px
+    # --- Ball highlight (specular reflection) ---
+    highlight_radius = int(ball_radius * 0.35)
+    highlight_offset_x = -int(ball_radius * 0.28)
+    highlight_offset_y = -int(ball_radius * 0.32)
+    highlight_cx = ball_cx + highlight_offset_x
+    highlight_cy = ball_cy + highlight_offset_y
+    highlight_color = (0xFF, 0x66, 0x66, 180)
 
-spec_x = bx + spec_offset_x
-spec_y = by + spec_offset_y
+    draw.ellipse(
+        [highlight_cx - highlight_radius, highlight_cy - highlight_radius,
+         highlight_cx + highlight_radius, highlight_cy + highlight_radius],
+        fill=highlight_color,
+    )
 
-draw.ellipse(
-    [
-        (spec_x - spec_radius, spec_y - spec_radius),
-        (spec_x + spec_radius, spec_y + spec_radius),
-    ],
-    fill=BALL_SPEC_COLOR,
-)
+    # Even smaller bright core highlight
+    core_radius = int(ball_radius * 0.15)
+    core_cx = highlight_cx - 3
+    core_cy = highlight_cy - 3
+    core_color = (255, 255, 255, 160)
 
-# ---------------------------------------------------------------------------
-# 6. Save and report
-# ---------------------------------------------------------------------------
-img.save(str(OUTPUT_PATH))
+    draw.ellipse(
+        [core_cx - core_radius, core_cy - core_radius,
+         core_cx + core_radius, core_cy + core_radius],
+        fill=core_color,
+    )
 
-w, h = img.size
-print(f"Input image saved to /workspace/output/input_image.png (size: {w}x{h})")
+    # --- Save ---
+    final_img = img.convert("RGB")
+    final_img.save(output_path)
+
+    w, h = final_img.size
+    print(f"Input image saved to /workspace/output/input_image.png (size: {w}x{h})")
+
+
+if __name__ == "__main__":
+    main()
