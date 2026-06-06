@@ -26,14 +26,20 @@ import traceback
 # 1. ROCm / environment checks  (before any torch import)
 # ---------------------------------------------------------------------------
 
-# 1a. Warn if PYTORCH_HIP_ALLOC_CONF is not set correctly.
-#     Do NOT override — Docker sets this.
+# 1a. Ensure PYTORCH_HIP_ALLOC_CONF=expandable_segments:True is set for all
+#     GPU operations.  Use setdefault so we never clobber a value that Docker
+#     (or the user) already placed in the environment, but we DO guarantee
+#     the variable is present.
+os.environ.setdefault(
+    "PYTORCH_HIP_ALLOC_CONF", "expandable_segments:True"
+)
+
 _hip_alloc = os.environ.get("PYTORCH_HIP_ALLOC_CONF", "")
 if "expandable_segments:True" not in _hip_alloc:
     print(
-        "[WARNING] PYTORCH_HIP_ALLOC_CONF=expandable_segments:True is NOT set. "
-        "Memory fragmentation may cause OOM on the 14B model. "
-        "This is normally set inside the Docker container.",
+        "[WARNING] PYTORCH_HIP_ALLOC_CONF is set but does not contain "
+        "'expandable_segments:True' — memory fragmentation may cause OOM "
+        f"on the 14B model.  Current value: {_hip_alloc!r}",
         flush=True,
     )
 else:
@@ -464,7 +470,7 @@ def run_inference(pipeline, precision: torch.dtype, output_path: str) -> dict:
         )
 
         # ---------------------------------------------------------------
-        # Video encoding via imageio (ffmpeg backend) — NEVER cv2
+        # Video encoding via imageio[ffmpeg] — NEVER cv2.VideoWriter
         # ---------------------------------------------------------------
         print(f"[{label}] Writing video to {output_path} …", flush=True)
 
@@ -474,7 +480,7 @@ def run_inference(pipeline, precision: torch.dtype, output_path: str) -> dict:
         iio.imwrite(
             output_path,
             video_array,
-            plugin="pyav",
+            plugin="ffmpeg",
             codec="libx264",
             fps=FPS,
         )
