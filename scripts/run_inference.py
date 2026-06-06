@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """
 Cosmos 2.5 Predict 14B — Inference & Benchmarking Pipeline
-Targets: AMD MI300X / ROCm 6.2 with HuggingFace diffusers >= 0.33.0
+Target: AMD MI300X / ROCm 6.2 with HuggingFace diffusers >= 0.33.0
 
-Timing notes:
-- All timing uses time.perf_counter() exclusively.
-- model_load_seconds : from_pretrained + .to("cuda")
-- preprocess_seconds : input image prep + any pipeline pre-processing
-- denoise_seconds    : DiT denoising loop (35 steps)
-- postprocess_seconds: latent decode + encode video to MP4 on disk
-- total_e2e_seconds  : wall-clock from input prep start to file fully written
+Timing notes
+------------
+All timing uses time.perf_counter() exclusively (no time.time(), no
+datetime.now(), no CUDA events).
+
+Timing categories:
+  model_load_seconds  — from_pretrained() + .to("cuda")
+  preprocess_seconds  — input image load / preparation
+  denoise_seconds     — DiT denoising loop (35 steps, via pipeline() call)
+  postprocess_seconds — latent decode + video encoding to MP4
+  total_e2e_seconds   — wall-clock from input prep start to video file written
 """
 
 import json
@@ -19,32 +23,33 @@ import time
 import traceback
 
 # ---------------------------------------------------------------------------
-# ROCm / environment checks — must happen before any torch import so that
-# env-var-driven behaviour (expandable_segments) is already active.
+# 1. ROCm / environment checks  (before any torch import)
 # ---------------------------------------------------------------------------
 
-# 1. Warn if PYTORCH_HIP_ALLOC_CONF is not set; do NOT override (Docker sets it).
-_HIP_ALLOC_CONF = os.environ.get("PYTORCH_HIP_ALLOC_CONF", "")
-if "expandable_segments:True" not in _HIP_ALLOC_CONF:
+# 1a. Warn if PYTORCH_HIP_ALLOC_CONF is not set correctly.
+#     Do NOT override — Docker sets this.
+_hip_alloc = os.environ.get("PYTORCH_HIP_ALLOC_CONF", "")
+if "expandable_segments:True" not in _hip_alloc:
     print(
         "[WARNING] PYTORCH_HIP_ALLOC_CONF=expandable_segments:True is NOT set. "
         "Memory fragmentation may cause OOM on the 14B model. "
-        "Normally this is set inside the Docker container.",
+        "This is normally set inside the Docker container.",
         flush=True,
     )
 else:
     print(
-        f"[INFO] PYTORCH_HIP_ALLOC_CONF={_HIP_ALLOC_CONF!r} — expandable_segments confirmed.",
+        f"[INFO] PYTORCH_HIP_ALLOC_CONF={_hip_alloc!r} — "
+        "expandable_segments confirmed.",
         flush=True,
     )
 
-# 2. HF_TOKEN is mandatory (gated model).
-HF_TOKEN = os.environ.get("HF_TOKEN", "")
+# 1b. HF_TOKEN is mandatory (gated model).
+HF_TOKEN: str = os.environ.get("HF_TOKEN", "")
 if not HF_TOKEN:
     print(
         "[ERROR] HF_TOKEN environment variable is not set. "
-        "The model nvidia/Cosmos-Predict2-14B-Video2World is gated and requires a "
-        "HuggingFace token with accepted license. "
+        "The model nvidia/Cosmos-Predict2-14B-Video2World is gated and "
+        "requires a HuggingFace token with accepted license. "
         "Set HF_TOKEN before running this script.",
         file=sys.stderr,
         flush=True,
@@ -54,7 +59,7 @@ else:
     print("[INFO] HF_TOKEN found.", flush=True)
 
 # ---------------------------------------------------------------------------
-# Imports (after env checks)
+# 2. Imports (after env checks)
 # ---------------------------------------------------------------------------
 import numpy as np
 import torch
@@ -62,20 +67,25 @@ import imageio.v3 as iio
 from PIL import Image
 
 # ---------------------------------------------------------------------------
-# ROCm-specific torch backend settings
+# 3. ROCm-specific torch backend settings
 # ---------------------------------------------------------------------------
 
 # TF32 must be disabled for ROCm compatibility.
 torch.backends.cuda.matmul.allow_tf32 = False
 
-# Flash-attention is NOT available on ROCm for this model; use mem-efficient SDPA.
+# Flash-attention is NOT available on ROCm for this model.
+# Use memory-efficient SDPA as the fallback.
 torch.backends.cuda.enable_flash_sdp(False)
 torch.backends.cuda.enable_mem_efficient_sdp(True)
 
-print("[INFO] torch backends configured for ROCm (no flash-attn, mem-efficient SDPA).", flush=True)
+print(
+    "[INFO] Torch backends configured for ROCm: "
+    "TF32=off, flash_sdp=off, mem_efficient_sdp=on.",
+    flush=True,
+)
 
 # ---------------------------------------------------------------------------
-# Constants
+# 4. Constants
 # ---------------------------------------------------------------------------
 MODEL_ID = "nvidia/Cosmos-Predict2-14B-Video2World"
 OUTPUT_DIR = "/workspace/output"
@@ -93,28 +103,29 @@ INPUT_IMAGE_PATH = os.path.join(OUTPUT_DIR, "input_ball_on_table.png")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 print(f"[INFO] Output directory: {OUTPUT_DIR}", flush=True)
 
-# ---------------------------------------------------------------------------
-# Helper: build or load input image
-# ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Helper: build or load conditioning image
+# ---------------------------------------------------------------------------
 def _get_input_image() -> Image.Image:
     """
-    Return a PIL Image to use as the conditioning frame.
-    Prefer the pre-generated file from create_input_image.py; fall back to a
-    synthetically generated image so this script is self-contained.
+    Return a PIL Image to use as the conditioning frame for Video2World.
+
+    Prefers the pre-generated file from create_input_image.py; falls back to
+    a synthetically generated image so this script is self-contained.
     """
     if os.path.exists(INPUT_IMAGE_PATH):
         print(f"[INFO] Loading conditioning image from {INPUT_IMAGE_PATH}", flush=True)
         return Image.open(INPUT_IMAGE_PATH).convert("RGB")
 
-    print("[INFO] Input image not found — generating a synthetic one in-memory.", flush=True)
+    print("[INFO] Input image not found — generating a synthetic one.", flush=True)
     width, height = 1024, 576
     img_array = np.zeros((height, width, 3), dtype=np.uint8)
 
-    # Sky gradient (light blue)
+    # Sky gradient (light blue → white)
     for row in range(height // 2):
-        blue = int(200 + 55 * row / (height // 2))
-        img_array[row, :] = [135, 206, min(blue, 255)]
+        blue_val = int(200 + 55 * row / (height // 2))
+        img_array[row, :] = [135, 206, min(blue_val, 255)]
 
     # Table surface (brown)
     table_top = int(height * 0.6)
@@ -138,97 +149,185 @@ def _get_input_image() -> Image.Image:
 
 
 # ---------------------------------------------------------------------------
-# Step-end callback: measure denoising time
+# Helper: check for NaN in raw pipeline output (BEFORE uint8 conversion)
 # ---------------------------------------------------------------------------
+def _check_nan_raw(raw_frames) -> tuple:
+    """
+    Inspect raw pipeline output frames for NaN values.
 
-class _DenoiseTimer:
-    """Accumulates time spent inside the denoising loop via callback."""
+    ``raw_frames`` can be:
+      - a list of PIL Images
+      - a list of numpy arrays (float or uint8)
+      - a list of torch.Tensors
+      - a numpy array of shape (T, H, W, C)
+      - a torch.Tensor
 
-    def __init__(self):
-        self._step_start: float = 0.0
-        self.accumulated: float = 0.0
-        self._first_step: bool = True
+    Returns (nan_detected: bool, nan_details: str, per_frame_info: list[dict])
+    """
+    nan_frame_infos: list = []
+    total_elements = 0
+    total_nan = 0
 
-    def callback(self, pipe, step_index, timestep, callback_kwargs):
-        """callback_on_step_end signature required by diffusers."""
-        now = time.perf_counter()
-        if self._first_step:
-            # First invocation — the timer was started just before pipeline() call;
-            # we treat this first call as marking the end of step 0.
-            self._first_step = False
+    # Normalise to a list of individual items
+    if isinstance(raw_frames, (np.ndarray, torch.Tensor)):
+        items = [raw_frames[i] for i in range(raw_frames.shape[0])]
+    else:
+        items = list(raw_frames)
+
+    for idx, frame in enumerate(items):
+        # Convert to float tensor for NaN-safe inspection
+        if isinstance(frame, Image.Image):
+            # PIL Images are always uint8 — NaN cannot survive in PIL
+            arr = np.array(frame).astype(np.float32)
+        elif isinstance(frame, torch.Tensor):
+            arr = frame.detach().cpu().float().numpy()
+        elif isinstance(frame, np.ndarray):
+            arr = frame.astype(np.float32)
         else:
-            self.accumulated += now - self._step_start
-        self._step_start = now
-        return callback_kwargs
+            continue
 
-    def start_first_step(self):
-        """Call this immediately before pipeline() to anchor first step timing."""
-        self._step_start = time.perf_counter()
-        self._first_step = True
-        self.accumulated = 0.0
+        n_el = arr.size
+        n_nan = int(np.isnan(arr).sum())
+        total_elements += n_el
+        total_nan += n_nan
+
+        if n_nan > 0:
+            nan_frame_infos.append({
+                "frame_index": idx,
+                "nan_count": n_nan,
+                "frame_total_elements": n_el,
+            })
+
+    if total_nan > 0:
+        pct = 100.0 * total_nan / total_elements if total_elements else 0.0
+        details = (
+            f"{total_nan} NaN values out of {total_elements} total elements "
+            f"({pct:.2f}%) across {len(nan_frame_infos)} frame(s)."
+        )
+        return True, details, nan_frame_infos
+    else:
+        return False, "", []
 
 
 # ---------------------------------------------------------------------------
-# Core inference function
+# Helper: convert raw frames to uint8 numpy arrays
 # ---------------------------------------------------------------------------
+def _frames_to_uint8(raw_frames) -> list:
+    """
+    Convert a list of frames (PIL / ndarray / Tensor) to a list of
+    uint8 (H, W, 3) numpy arrays suitable for video encoding.
+    """
+    out: list = []
+    for frame in raw_frames:
+        if isinstance(frame, Image.Image):
+            out.append(np.array(frame.convert("RGB"), dtype=np.uint8))
+        elif isinstance(frame, np.ndarray):
+            if frame.dtype == np.uint8:
+                out.append(frame)
+            else:
+                out.append(
+                    (np.clip(frame, 0.0, 1.0) * 255).astype(np.uint8)
+                )
+        elif isinstance(frame, torch.Tensor):
+            t = frame.detach().cpu().float()
+            arr = (torch.clamp(t, 0.0, 1.0) * 255).byte().numpy()
+            out.append(arr)
+        else:
+            raise RuntimeError(f"Unknown frame type: {type(frame)}")
+    return out
 
+
+# ---------------------------------------------------------------------------
+# Core inference function (reusable for BF16 and FP16)
+# ---------------------------------------------------------------------------
 def run_inference(pipeline, precision: torch.dtype, output_path: str) -> dict:
     """
-    Run one full inference pass with the given pipeline and precision.
+    Run one full inference pass with the given precision.
 
-    Returns a dict with timing keys:
+    Parameters
+    ----------
+    pipeline : CosmosPredictPipeline
+        Already loaded and on CUDA.
+    precision : torch.dtype
+        ``torch.bfloat16`` or ``torch.float16``.
+    output_path : str
+        Where to write the output MP4 video.
+
+    Returns
+    -------
+    dict with keys:
         preprocess_seconds, denoise_seconds, postprocess_seconds,
-        total_e2e_seconds, nan_detected (FP16 only), nan_details (FP16 only)
+        total_e2e_seconds.
+        For FP16 runs: nan_detected (bool), nan_details (str).
     """
-    precision_label = "BF16" if precision == torch.bfloat16 else "FP16"
-    print(f"\n{'='*60}", flush=True)
-    print(f"[{precision_label}] Starting inference run", flush=True)
-    print(f"{'='*60}", flush=True)
+    label = "BF16" if precision == torch.bfloat16 else "FP16"
+    print(f"\n{'=' * 60}", flush=True)
+    print(f"[{label}] Starting inference run", flush=True)
+    print(f"{'=' * 60}", flush=True)
 
     result: dict = {}
 
     # ------------------------------------------------------------------
-    # 1. Preprocess — input image load / prep
+    # 1. Preprocess — input image load / preparation
     # ------------------------------------------------------------------
-    print(f"[{precision_label}] Preprocessing input image …", flush=True)
+    print(f"[{label}] Preprocessing: loading conditioning image …", flush=True)
     t_total_start = time.perf_counter()
     t_pre_start = time.perf_counter()
 
     try:
         input_image = _get_input_image()
-        # Some diffusers pipelines accept images as PIL, some as tensors.
-        # We keep it as PIL here; the pipeline's own preprocessor handles the rest.
         print(
-            f"[{precision_label}] Input image ready: {input_image.size} {input_image.mode}",
+            f"[{label}] Input image ready: size={input_image.size}, "
+            f"mode={input_image.mode}",
             flush=True,
         )
     except Exception:
-        print(f"[{precision_label}][ERROR] Preprocessing failed:\n{traceback.format_exc()}", flush=True)
+        print(
+            f"[{label}][ERROR] Preprocessing failed:\n"
+            f"{traceback.format_exc()}",
+            flush=True,
+        )
         raise
 
     t_pre_end = time.perf_counter()
-    result["preprocess_seconds"] = t_pre_end - t_pre_start
-    print(f"[{precision_label}] Preprocess done in {result['preprocess_seconds']:.3f}s", flush=True)
+    result["preprocess_seconds"] = round(t_pre_end - t_pre_start, 6)
+    print(
+        f"[{label}] Preprocess done in {result['preprocess_seconds']:.3f}s",
+        flush=True,
+    )
 
     # ------------------------------------------------------------------
-    # 2. Denoising — DiT loop (35 steps)
+    # 2. Denoising — DiT loop (NUM_INFERENCE_STEPS steps)
     # ------------------------------------------------------------------
-    print(f"[{precision_label}] Starting DiT denoising ({NUM_INFERENCE_STEPS} steps) …", flush=True)
+    print(
+        f"[{label}] Starting DiT denoising "
+        f"({NUM_INFERENCE_STEPS} steps) …",
+        flush=True,
+    )
 
-    denoise_timer = _DenoiseTimer()
+    # Cast pipeline to the requested precision.
+    pipeline = pipeline.to(dtype=precision)
+
     output = None
 
     try:
-        # Cast pipeline to requested precision
-        pipeline = pipeline.to(dtype=precision)
+        # Time the full pipeline() call as denoise_seconds.
+        # NOTE: The pipeline internally performs text encoding, VAE encoding
+        # of the conditioning image, the denoising loop, and VAE decoding.
+        # If the pipeline supports callback_on_step_end, we use it for
+        # progress but still report the full pipeline() wall-clock as
+        # denoise_seconds (since isolating only the UNet/DiT loop is not
+        # reliably possible with the public diffusers API).
 
-        # We time the full pipeline() call as denoise_seconds.
-        # The callback accumulates per-step time; if the pipeline does not
-        # support callbacks, we fall back to timing the whole call.
-        # In either case we record the wall-clock of pipeline() as the
-        # primary denoise measurement.
+        def _step_progress(pipe, step_index, timestep, callback_kwargs):
+            """Print step progress."""
+            print(
+                f"[{label}]   Step {step_index + 1}/{NUM_INFERENCE_STEPS}",
+                flush=True,
+            )
+            return callback_kwargs
+
         t_denoise_start = time.perf_counter()
-        denoise_timer.start_first_step()
 
         try:
             output = pipeline(
@@ -236,16 +335,19 @@ def run_inference(pipeline, precision: torch.dtype, output_path: str) -> dict:
                 image=input_image,
                 num_frames=NUM_FRAMES,
                 num_inference_steps=NUM_INFERENCE_STEPS,
-                callback_on_step_end=denoise_timer.callback,
+                callback_on_step_end=_step_progress,
                 callback_on_step_end_tensor_inputs=[],
             )
-        except TypeError:
-            # Pipeline may not accept callback_on_step_end; retry without it.
+        except TypeError as exc:
+            # Pipeline may not accept callback_on_step_end or some
+            # parameters; retry with minimal arguments.
             print(
-                f"[{precision_label}][WARNING] callback_on_step_end not supported — "
-                "timing full pipeline() call as denoise_seconds.",
+                f"[{label}][WARNING] Pipeline call with callback failed "
+                f"({exc}). Retrying without callback — timing the full "
+                f"pipeline() call as denoise_seconds.",
                 flush=True,
             )
+            t_denoise_start = time.perf_counter()
             output = pipeline(
                 prompt=PROMPT,
                 image=input_image,
@@ -254,138 +356,154 @@ def run_inference(pipeline, precision: torch.dtype, output_path: str) -> dict:
             )
 
         t_denoise_end = time.perf_counter()
-        result["denoise_seconds"] = t_denoise_end - t_denoise_start
+        result["denoise_seconds"] = round(t_denoise_end - t_denoise_start, 6)
         print(
-            f"[{precision_label}] Denoising done in {result['denoise_seconds']:.3f}s",
+            f"[{label}] Denoising done in {result['denoise_seconds']:.3f}s",
             flush=True,
         )
 
     except Exception:
-        print(f"[{precision_label}][ERROR] Denoising failed:\n{traceback.format_exc()}", flush=True)
+        print(
+            f"[{label}][ERROR] Denoising failed:\n"
+            f"{traceback.format_exc()}",
+            flush=True,
+        )
         raise
 
     # ------------------------------------------------------------------
-    # 3. Postprocess — latent decode + video encode
+    # 3. Postprocess — extract frames, NaN check, video encoding
     # ------------------------------------------------------------------
-    print(f"[{precision_label}] Postprocessing: decoding latents and encoding video …", flush=True)
+    print(
+        f"[{label}] Postprocessing: extracting frames and encoding video …",
+        flush=True,
+    )
     t_post_start = time.perf_counter()
 
     try:
-        # Extract frames from pipeline output.
-        # diffusers Cosmos pipeline returns an object with `.frames`
-        # which is a list of lists of PIL Images (batch × frames).
-        if hasattr(output, "frames"):
-            frames_raw = output.frames[0]  # first (and only) batch item
-        elif hasattr(output, "videos"):
-            # Some pipelines return `.videos` as numpy arrays [B, T, H, W, C].
-            frames_raw = output.videos[0]
+        # Extract raw frames from pipeline output.
+        # diffusers CosmosPredictPipeline returns an object with .frames
+        # (list of lists of PIL Images: batch × frames) or .videos
+        # (numpy array [B, T, H, W, C]).
+        if hasattr(output, "frames") and output.frames is not None:
+            raw_frames = output.frames[0]  # first (only) batch item
+        elif hasattr(output, "videos") and output.videos is not None:
+            raw_frames = output.videos[0]
         else:
+            available = [
+                a for a in dir(output) if not a.startswith("_")
+            ]
             raise RuntimeError(
-                f"Cannot extract frames from pipeline output of type {type(output)}. "
-                f"Available attrs: {[a for a in dir(output) if not a.startswith('_')]}"
+                f"Cannot extract frames from pipeline output "
+                f"(type={type(output)}). "
+                f"Available attributes: {available}"
             )
 
-        # Convert frames to uint8 numpy arrays.
-        frames_np: list[np.ndarray] = []
-        for frame in frames_raw:
-            if isinstance(frame, Image.Image):
-                frames_np.append(np.array(frame.convert("RGB"), dtype=np.uint8))
-            elif isinstance(frame, np.ndarray):
-                if frame.dtype != np.uint8:
-                    frame = (np.clip(frame, 0.0, 1.0) * 255).astype(np.uint8)
-                frames_np.append(frame)
-            elif isinstance(frame, torch.Tensor):
-                t = frame.detach().cpu().float()
-                arr = (torch.clamp(t, 0.0, 1.0) * 255).byte().numpy()
-                frames_np.append(arr)
-            else:
-                raise RuntimeError(f"Unknown frame type: {type(frame)}")
-
-        # ------------------------------------------------------------------
-        # FP16 NaN detection
-        # ------------------------------------------------------------------
-        nan_detected = False
-        nan_details_str = ""
+        # ---------------------------------------------------------------
+        # FP16 NaN detection (BEFORE uint8 conversion!)
+        # NaN cannot survive conversion to uint8, so we must check the
+        # raw output first.
+        # ---------------------------------------------------------------
         if precision == torch.float16:
-            print(f"[{precision_label}] Checking for NaN values in output frames …", flush=True)
-            nan_frame_indices = []
-            total_elements = 0
-            total_nan_elements = 0
+            print(
+                f"[{label}] Checking for NaN values in output frames …",
+                flush=True,
+            )
+            nan_detected, nan_details, nan_frame_infos = _check_nan_raw(
+                raw_frames
+            )
 
-            for idx, f in enumerate(frames_np):
-                arr_f = f.astype(np.float32)
-                nan_mask = np.isnan(arr_f)
-                n_nan = int(nan_mask.sum())
-                total_nan_elements += n_nan
-                total_elements += arr_f.size
-                if n_nan > 0:
-                    nan_frame_indices.append(
-                        {"frame_index": idx, "nan_count": n_nan, "frame_total_pixels": arr_f.size}
-                    )
-
-            if total_nan_elements > 0:
-                nan_detected = True
-                nan_pct = 100.0 * total_nan_elements / total_elements if total_elements else 0.0
-                nan_details_str = (
-                    f"{total_nan_elements} NaN values out of {total_elements} total elements "
-                    f"({nan_pct:.2f}%) across {len(nan_frame_indices)} frame(s)."
+            if nan_detected:
+                print(
+                    f"[{label}][WARNING] NaN detected! {nan_details}",
+                    flush=True,
                 )
-                print(f"[{precision_label}][WARNING] NaN detected! {nan_details_str}", flush=True)
 
                 # Write NaN report JSON
+                nan_pct = 0.0
+                total_nan = sum(f["nan_count"] for f in nan_frame_infos)
+                total_el = sum(
+                    f["frame_total_elements"] for f in nan_frame_infos
+                )
+                if total_el > 0:
+                    nan_pct = 100.0 * total_nan / total_el
+
                 nan_report = {
                     "precision": "fp16",
                     "nan_detected": True,
-                    "total_nan_elements": total_nan_elements,
-                    "total_elements": total_elements,
+                    "total_nan_elements": total_nan,
+                    "total_elements": total_el,
                     "nan_percentage": round(nan_pct, 4),
-                    "affected_frames": nan_frame_indices,
-                    "summary": nan_details_str,
+                    "affected_frames": nan_frame_infos,
+                    "summary": nan_details,
                 }
                 with open(FP16_NAN_REPORT, "w") as fh:
                     json.dump(nan_report, fh, indent=2)
-                print(f"[{precision_label}] NaN report written to {FP16_NAN_REPORT}", flush=True)
+                print(
+                    f"[{label}] NaN report written to {FP16_NAN_REPORT}",
+                    flush=True,
+                )
 
                 result["nan_detected"] = True
-                result["nan_details"] = nan_details_str
+                result["nan_details"] = nan_details
             else:
-                print(f"[{precision_label}] No NaN values detected — output looks clean.", flush=True)
+                print(
+                    f"[{label}] No NaN values detected — output is clean.",
+                    flush=True,
+                )
                 result["nan_detected"] = False
                 result["nan_details"] = ""
 
-        # ------------------------------------------------------------------
-        # Video encoding via imageio.v3 (ffmpeg backend) — NEVER cv2.VideoWriter
-        # ------------------------------------------------------------------
-        print(f"[{precision_label}] Writing video to {output_path} …", flush=True)
+        # ---------------------------------------------------------------
+        # Convert frames to uint8 numpy arrays
+        # ---------------------------------------------------------------
+        frames_np = _frames_to_uint8(raw_frames)
+        print(
+            f"[{label}] Extracted {len(frames_np)} frames, "
+            f"shape={frames_np[0].shape if frames_np else 'N/A'}",
+            flush=True,
+        )
 
-        # imageio.v3 write: pass list of uint8 HxWxC arrays
+        # ---------------------------------------------------------------
+        # Video encoding via imageio (ffmpeg backend) — NEVER cv2
+        # ---------------------------------------------------------------
+        print(f"[{label}] Writing video to {output_path} …", flush=True)
+
+        # Stack frames into (T, H, W, 3) array for imageio.v3
+        video_array = np.stack(frames_np, axis=0)
+
         iio.imwrite(
             output_path,
-            frames_np,
-            plugin="ffmpeg",
-            fps=FPS,
+            video_array,
+            plugin="pyav",
             codec="libx264",
-            output_params=["-pix_fmt", "yuv420p", "-crf", "18"],
+            fps=FPS,
         )
 
         if not os.path.exists(output_path):
-            raise RuntimeError(f"Video file was not created at {output_path}")
+            raise RuntimeError(
+                f"Video file was not created at {output_path}"
+            )
 
         video_size_mb = os.path.getsize(output_path) / (1024 * 1024)
         print(
-            f"[{precision_label}] Video written: {output_path} "
+            f"[{label}] Video written: {output_path} "
             f"({len(frames_np)} frames, {video_size_mb:.2f} MB)",
             flush=True,
         )
 
     except Exception:
-        print(f"[{precision_label}][ERROR] Postprocessing failed:\n{traceback.format_exc()}", flush=True)
+        print(
+            f"[{label}][ERROR] Postprocessing failed:\n"
+            f"{traceback.format_exc()}",
+            flush=True,
+        )
         raise
 
     t_post_end = time.perf_counter()
-    result["postprocess_seconds"] = t_post_end - t_post_start
+    result["postprocess_seconds"] = round(t_post_end - t_post_start, 6)
     print(
-        f"[{precision_label}] Postprocess done in {result['postprocess_seconds']:.3f}s",
+        f"[{label}] Postprocess done in "
+        f"{result['postprocess_seconds']:.3f}s",
         flush=True,
     )
 
@@ -393,9 +511,9 @@ def run_inference(pipeline, precision: torch.dtype, output_path: str) -> dict:
     # 4. Total end-to-end wall-clock
     # ------------------------------------------------------------------
     t_total_end = time.perf_counter()
-    result["total_e2e_seconds"] = t_total_end - t_total_start
+    result["total_e2e_seconds"] = round(t_total_end - t_total_start, 6)
     print(
-        f"[{precision_label}] Total end-to-end: {result['total_e2e_seconds']:.3f}s",
+        f"[{label}] Total end-to-end: {result['total_e2e_seconds']:.3f}s",
         flush=True,
     )
 
@@ -403,27 +521,116 @@ def run_inference(pipeline, precision: torch.dtype, output_path: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Main
+# Formatted summary table
 # ---------------------------------------------------------------------------
+def _print_summary(timing: dict) -> None:
+    """Print a formatted timing summary table to stdout."""
+    keys = [
+        "model_load_seconds",
+        "preprocess_seconds",
+        "denoise_seconds",
+        "postprocess_seconds",
+        "total_e2e_seconds",
+    ]
+    labels = {
+        "model_load_seconds":  "Model Load",
+        "preprocess_seconds":  "Preprocess",
+        "denoise_seconds":     "Denoise (DiT)",
+        "postprocess_seconds": "Postprocess",
+        "total_e2e_seconds":   "Total E2E",
+    }
 
-def main():
+    col_w = 18  # width of each numeric column
+    cat_w = 20  # width of category column
+    sep = (
+        "+" + "-" * (cat_w + 2)
+        + "+" + "-" * (col_w + 2)
+        + "+" + "-" * (col_w + 2)
+        + "+"
+    )
+
+    print(flush=True)
+    print(sep, flush=True)
+    print(
+        f"| {'Cosmos 2.5 Predict 14B — Timing Summary':<{cat_w + 2 * col_w + 6}s}|",
+        flush=True,
+    )
+    print(sep, flush=True)
+    print(
+        f"| {'Timing Category':<{cat_w}s} "
+        f"| {'BF16 (s)':>{col_w}s} "
+        f"| {'FP16 (s)':>{col_w}s} |",
+        flush=True,
+    )
+    print(sep, flush=True)
+
+    for key in keys:
+        bf16_val = timing.get("bf16", {}).get(key)
+        fp16_val = timing.get("fp16", {}).get(key)
+
+        if isinstance(bf16_val, (int, float)):
+            bf16_str = f"{bf16_val:>{col_w - 2}.3f} s"
+        else:
+            bf16_str = f"{'N/A':>{col_w}s}"
+
+        if isinstance(fp16_val, (int, float)):
+            fp16_str = f"{fp16_val:>{col_w - 2}.3f} s"
+        else:
+            fp16_str = f"{'N/A':>{col_w}s}"
+
+        print(
+            f"| {labels[key]:<{cat_w}s} | {bf16_str} | {fp16_str} |",
+            flush=True,
+        )
+
+    print(sep, flush=True)
+
+    # NaN note for FP16
+    fp16_nan = timing.get("fp16", {}).get("nan_detected")
+    if fp16_nan is True:
+        nan_msg = timing.get("fp16", {}).get("nan_details", "NaN detected")
+        print(f"[FP16] WARNING — NaN detected: {nan_msg}", flush=True)
+    elif fp16_nan is False:
+        print("[FP16] No NaN values detected in output.", flush=True)
+
+    # Error notes
+    for run_key in ("bf16", "fp16"):
+        err = timing.get(run_key, {}).get("error")
+        if err:
+            print(
+                f"[{run_key.upper()}] ERROR during run — see log above.",
+                flush=True,
+            )
+
+    print(flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Main entry point
+# ---------------------------------------------------------------------------
+def main() -> None:
     timing: dict = {}
 
-    # ------------------------------------------------------------------
-    # Model loading (timed)
-    # ------------------------------------------------------------------
+    # ==================================================================
+    # Model loading (timed as model_load_seconds)
+    # ==================================================================
     print("\n" + "=" * 60, flush=True)
     print("[INFO] Loading Cosmos pipeline …", flush=True)
     print("=" * 60, flush=True)
 
     pipeline = None
+    model_load_seconds: float = 0.0
 
-    # We load in BF16 first (more stable).  For FP16 we cast later.
     try:
         from diffusers import CosmosPredictPipeline  # diffusers >= 0.33.0
 
+        print(
+            f"[INFO] CosmosPredictPipeline.from_pretrained("
+            f"{MODEL_ID!r}, torch_dtype=bfloat16) …",
+            flush=True,
+        )
+
         t_load_start = time.perf_counter()
-        print(f"[INFO] Calling CosmosPredictPipeline.from_pretrained({MODEL_ID!r}) …", flush=True)
 
         pipeline = CosmosPredictPipeline.from_pretrained(
             MODEL_ID,
@@ -435,97 +642,61 @@ def main():
         pipeline = pipeline.to("cuda")
 
         t_load_end = time.perf_counter()
-        model_load_seconds = t_load_end - t_load_start
+        model_load_seconds = round(t_load_end - t_load_start, 6)
         print(f"[INFO] Model loaded in {model_load_seconds:.3f}s", flush=True)
 
     except Exception:
-        print(f"[FATAL] Model loading failed:\n{traceback.format_exc()}", flush=True)
+        print(
+            f"[FATAL] Model loading failed:\n{traceback.format_exc()}",
+            flush=True,
+        )
         sys.exit(1)
 
-    # ------------------------------------------------------------------
+    # ==================================================================
     # BF16 inference run
-    # ------------------------------------------------------------------
+    # ==================================================================
     bf16_result: dict = {"model_load_seconds": model_load_seconds}
     try:
         bf16_run = run_inference(pipeline, torch.bfloat16, OUTPUT_BF16)
         bf16_result.update(bf16_run)
     except Exception:
-        print(f"[ERROR] BF16 run failed:\n{traceback.format_exc()}", flush=True)
+        print(
+            f"[ERROR] BF16 run failed:\n{traceback.format_exc()}",
+            flush=True,
+        )
         bf16_result["error"] = traceback.format_exc()
 
     timing["bf16"] = bf16_result
 
-    # ------------------------------------------------------------------
+    # ==================================================================
     # FP16 inference run
-    # ------------------------------------------------------------------
-    # Reuse the same loaded pipeline — just cast to float16.
+    # ==================================================================
+    # Reuse the same loaded pipeline — cast to float16 inside run_inference.
     fp16_result: dict = {"model_load_seconds": model_load_seconds}
     try:
         fp16_run = run_inference(pipeline, torch.float16, OUTPUT_FP16)
         fp16_result.update(fp16_run)
     except Exception:
-        print(f"[ERROR] FP16 run failed:\n{traceback.format_exc()}", flush=True)
+        print(
+            f"[ERROR] FP16 run failed:\n{traceback.format_exc()}",
+            flush=True,
+        )
         fp16_result["error"] = traceback.format_exc()
 
     timing["fp16"] = fp16_result
 
-    # ------------------------------------------------------------------
+    # ==================================================================
     # Write timing results JSON
-    # ------------------------------------------------------------------
+    # ==================================================================
     print(f"\n[INFO] Writing timing results to {TIMING_JSON} …", flush=True)
     with open(TIMING_JSON, "w") as fh:
         json.dump(timing, fh, indent=2)
-    print(f"[INFO] Timing results written.", flush=True)
+    print("[INFO] Timing results written.", flush=True)
 
-    # ------------------------------------------------------------------
+    # ==================================================================
     # Print formatted summary table
-    # ------------------------------------------------------------------
+    # ==================================================================
     _print_summary(timing)
-
-
-def _print_summary(timing: dict):
-    """Print a formatted timing summary table to stdout."""
-    keys = [
-        "model_load_seconds",
-        "preprocess_seconds",
-        "denoise_seconds",
-        "postprocess_seconds",
-        "total_e2e_seconds",
-    ]
-    labels = {
-        "model_load_seconds":  "Model load      ",
-        "preprocess_seconds":  "Preprocess      ",
-        "denoise_seconds":     "Denoise (DiT)   ",
-        "postprocess_seconds": "Postprocess     ",
-        "total_e2e_seconds":   "Total E2E       ",
-    }
-    sep = "+" + "-" * 22 + "+" + "-" * 18 + "+" + "-" * 18 + "+"
-    header = f"| {'Timing Category':20s} | {'BF16 (s)':>16s} | {'FP16 (s)':>16s} |"
-
-    print("\n" + sep, flush=True)
-    print("| Cosmos 2.5 Predict 14B — Timing Summary" + " " * 17 + "|", flush=True)
-    print(sep, flush=True)
-    print(header, flush=True)
-    print(sep, flush=True)
-
-    for k in keys:
-        bf16_val = timing.get("bf16", {}).get(k)
-        fp16_val = timing.get("fp16", {}).get(k)
-        bf16_str = f"{bf16_val:>14.3f}s" if isinstance(bf16_val, (int, float)) else f"{'N/A':>15s}"
-        fp16_str = f"{fp16_val:>14.3f}s" if isinstance(fp16_val, (int, float)) else f"{'N/A':>15s}"
-        print(f"| {labels[k]} | {bf16_str} | {fp16_str} |", flush=True)
-
-    print(sep, flush=True)
-
-    # NaN note
-    fp16_nan = timing.get("fp16", {}).get("nan_detected")
-    if fp16_nan is True:
-        nan_msg = timing.get("fp16", {}).get("nan_details", "NaN detected")
-        print(f"[FP16] ⚠  NaN WARNING: {nan_msg}", flush=True)
-    elif fp16_nan is False:
-        print("[FP16] ✓  No NaN values detected in output.", flush=True)
-
-    print("", flush=True)
 
 
 # ---------------------------------------------------------------------------
