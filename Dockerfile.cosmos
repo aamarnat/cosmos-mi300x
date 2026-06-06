@@ -13,7 +13,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN pip install --upgrade pip
 
-RUN pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/rocm6.2
+# Remove any NVIDIA-specific packages that may be bundled in the base image
+RUN pip uninstall -y apex flash-attn transformer-engine megatron-core 2>/dev/null || true
+
+RUN pip install --no-cache-dir --force-reinstall torch==2.5.1+rocm6.2 torchvision --index-url https://download.pytorch.org/whl/rocm6.2
 
 RUN pip install --no-cache-dir diffusers transformers accelerate huggingface_hub
 
