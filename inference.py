@@ -33,7 +33,7 @@ from diffusers import CosmosVideoToWorldPipeline
 NUM_FRAMES = 25
 NUM_INFERENCE_STEPS = 50
 FPS = 5
-INPUT_IMAGE = "/workspace/input_image.png"
+INPUT_IMAGE = "/workspace/output/input_image.png"
 OUTPUT_DIR = pathlib.Path("/workspace/output")
 MODEL_ID = "nvidia/Cosmos-2.5-Predict-14B"
 
@@ -371,6 +371,11 @@ def run_benchmark(
     post_t = postprocess_and_save(output, output_video_path, FPS)
 
     total_wall = time.perf_counter() - t_total_start
+
+    # Explicitly release pipeline to free GPU memory
+    del pipe
+    del output
+    torch.cuda.empty_cache()
 
     results = {
         "model_load_wall": load_t["wall"],
