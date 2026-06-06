@@ -1,0 +1,25 @@
+# Base image: ROCm 6.2.3 + Ubuntu 22.04 + Python 3.10 + PyTorch 2.3.0
+# Fallback if primary unavailable: rocm/pytorch:rocm6.2_ubuntu22.04_py3.10_pytorch_release_2.3.0
+FROM rocm/pytorch:rocm6.2.3_ubuntu22.04_py3.10_pytorch_release_2.3.0
+
+# Install required Python packages in a single layer with pinned minimum versions
+RUN pip install --no-cache-dir \
+    "diffusers>=0.33.0" \
+    "transformers>=4.48.0" \
+    "accelerate>=0.34.0" \
+    safetensors \
+    einops \
+    opencv-python-headless \
+    "imageio[ffmpeg]" \
+    pillow \
+    matplotlib
+
+# Environment variables for ROCm/HIP memory and device configuration
+ENV PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
+ENV HSA_FORCE_FINE_GRAIN_PCIE=1
+ENV HIP_VISIBLE_DEVICES=0
+
+# Workspace setup
+WORKDIR /workspace
+COPY scripts/ /workspace/scripts/
+RUN mkdir -p /workspace/output/
