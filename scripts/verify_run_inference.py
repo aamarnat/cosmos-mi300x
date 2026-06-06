@@ -2,17 +2,12 @@
 """
 Verification script for scripts/run_inference.py.
 
-Checks all success criteria using static analysis (no GPU required).
-Prints PASS/FAIL for each check and exits with code 0 only if ALL pass.
+Checks all success criteria using static analysis only (no GPU required).
+Prints PASS/FAIL for each check and exits with code 0 only if ALL pass,
+exit code 1 otherwise.
 
-Design notes
-------------
-Several checks intentionally strip Python comment tokens from the source
-before testing for *absent* strings.  This prevents false positives from
-comment text such as ``# no time.time()`` or ``# NEVER cv2.VideoWriter``.
-
-The helper ``_strip_comments`` uses the tokenize module for accuracy and
-falls back to a simple regex if tokenisation fails.
+IMPORTANT: py_compile is invoked with a temporary cfile so that no .pyc
+bytecode is written into the source tree.
 """
 
 import io
@@ -20,6 +15,7 @@ import os
 import py_compile
 import re
 import sys
+import tempfile
 import tokenize
 
 # ---------------------------------------------------------------------------
@@ -31,10 +27,11 @@ TARGET = os.path.join(HERE, "run_inference.py")
 # ---------------------------------------------------------------------------
 # Check registry
 # ---------------------------------------------------------------------------
-results: list[tuple[str, bool, str]] = []  # (label, passed, detail)
+results: list[tuple[str, bool, str]] = []
 
 
 def check(label: str, passed: bool, detail: str = "") -> bool:
+    """Record and print a single check result."""
     results.append((label, passed, detail))
     status = "PASS" if passed else "FAIL"
     suffix = f"  ({detail})" if detail else ""
@@ -43,40 +40,30 @@ def check(label: str, passed: bool, detail: str = "") -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Source helpers
+# Source helper: strip comments and docstrings for "absent" checks
 # ---------------------------------------------------------------------------
-
 def _strip_non_code(src: str) -> str:
     """
-    Return the source with all comment and docstring tokens removed.
+    Return source with all COMMENT tokens and standalone-string-expression
+    (docstring) tokens removed.
 
-    Specifically removes:
-      * COMMENT tokens  (``# …``)
-      * STRING tokens that are *bare expression statements* (docstrings),
-        i.e. STRING tokens immediately followed by a NEWLINE token with no
-        other meaningful tokens in between on that logical statement.
-
-    This prevents false positives when checking for *absent* strings that
-    happen to appear only in docstrings or comments (e.g. the module docstring
-    saying "no time.time()" or a comment saying "NEVER cv2.VideoWriter").
-
-    Uses ``tokenize`` for accuracy.  Falls back to a simple regex on error.
+    This prevents false positives when asserting that a string is *absent*
+    from executable code — e.g. a docstring saying "no time.time()" should
+    not trigger a failure for the "time.time() must not appear" check.
     """
     try:
         raw_tokens = list(
             tokenize.generate_tokens(io.StringIO(src).readline)
         )
     except tokenize.TokenError:
-        # Fallback: strip comment lines and triple-quoted docstrings crudely.
+        # Fallback: crude regex-based stripping
         no_comments = re.sub(r"#[^\n]*", "", src)
         no_docstrings = re.sub(
             r'(?ms)^[ \t]*(""".*?"""|\'\'\'.*?\'\'\')\s*$', "", no_comments
         )
         return no_docstrings
 
-    # Identify bare-string-expression (docstring) token positions.
-    # A STRING token is a docstring if the very next non-NL, non-INDENT,
-    # non-DEDENT, non-COMMENT token is a NEWLINE (logical line terminator).
+    # Identify bare-string-expression (docstring) positions.
     _TRANSPARENT = {
         tokenize.NL, tokenize.INDENT, tokenize.DEDENT,
         tokenize.COMMENT, tokenize.ENCODING,
@@ -84,26 +71,25 @@ def _strip_non_code(src: str) -> str:
 
     docstring_positions: set[tuple] = set()
     n = len(raw_tokens)
-    for i, (tok_type, tok_string, start, end, line) in enumerate(raw_tokens):
-        if tok_type != tokenize.STRING:
+    for i, tok in enumerate(raw_tokens):
+        if tok.type != tokenize.STRING:
             continue
-        # Look ahead for the next meaningful token.
         j = i + 1
         while j < n and raw_tokens[j].type in _TRANSPARENT:
             j += 1
         if j < n and raw_tokens[j].type == tokenize.NEWLINE:
-            docstring_positions.add(start)
+            docstring_positions.add(tok.start)
 
-    # Rebuild source excluding COMMENT tokens and docstring STRINGs.
-    result: list[str] = []
-    for tok_type, tok_string, start, end, line in raw_tokens:
-        if tok_type == tokenize.COMMENT:
+    # Rebuild without COMMENT and docstring tokens
+    parts: list[str] = []
+    for tok in raw_tokens:
+        if tok.type == tokenize.COMMENT:
             continue
-        if tok_type == tokenize.STRING and start in docstring_positions:
+        if tok.type == tokenize.STRING and tok.start in docstring_positions:
             continue
-        result.append(tok_string)
+        parts.append(tok.string)
 
-    return " ".join(result)
+    return " ".join(parts)
 
 
 # ===========================================================================
@@ -118,11 +104,10 @@ if not file_exists:
     sys.exit(1)
 
 # ---------------------------------------------------------------------------
-# Load source once for all subsequent string-based checks.
-# CODE_ONLY = source with comment tokens removed (used for "absent" checks).
+# Load source once
 # ---------------------------------------------------------------------------
-with open(TARGET, "r", encoding="utf-8") as _fh:
-    SOURCE = _fh.read()
+with open(TARGET, "r", encoding="utf-8") as fh:
+    SOURCE = fh.read()
 
 CODE_ONLY = _strip_non_code(SOURCE)
 
@@ -134,16 +119,14 @@ check(
     "Contains 'CosmosPredictPipeline'",
     "CosmosPredictPipeline" in SOURCE,
 )
-# Check only non-comment code so that a docstring explaining what NOT to use
-# does not cause a spurious failure.
 check(
-    "Does NOT contain 'CosmosTextToWorldPipeline' (comments excluded)",
+    "Does NOT contain 'CosmosTextToWorldPipeline' (code only)",
     "CosmosTextToWorldPipeline" not in CODE_ONLY,
     "deprecated API must be absent from executable code",
 )
 
 # ===========================================================================
-# 3. Timing instrumentation — all 5 category strings present
+# 3. Timing instrumentation — all 5 category strings
 # ===========================================================================
 print("\n=== Check 3: Timing instrumentation ===")
 timing_keys = [
@@ -157,17 +140,15 @@ for key in timing_keys:
     check(f"Timing key '{key}' present", key in SOURCE)
 
 # ===========================================================================
-# 4. perf_counter usage / no time.time() in executable code
+# 4. perf_counter usage / no time.time()
 # ===========================================================================
 print("\n=== Check 4: perf_counter usage ===")
 check(
     "time.perf_counter() is used",
     "time.perf_counter()" in SOURCE,
 )
-# Use CODE_ONLY so a comment such as "# no time.time()" does not trigger a
-# false failure — we only care whether time.time() appears in real code.
 check(
-    "time.time() is NOT used in executable code (comments excluded)",
+    "time.time() is NOT used in executable code",
     "time.time()" not in CODE_ONLY,
     "time.time() must be absent from executable code",
 )
@@ -176,34 +157,31 @@ check(
 # 5. Precision runs — both bfloat16 and float16
 # ===========================================================================
 print("\n=== Check 5: Precision runs ===")
-bf16_present = "torch.bfloat16" in SOURCE or "bfloat16" in SOURCE
-fp16_present = "torch.float16" in SOURCE or "float16" in SOURCE
 check(
     "torch.bfloat16 (or bfloat16) present",
-    bf16_present,
+    "torch.bfloat16" in SOURCE or "bfloat16" in SOURCE,
 )
 check(
     "torch.float16 (or float16) present",
-    fp16_present,
+    "torch.float16" in SOURCE or "float16" in SOURCE,
 )
 
 # ===========================================================================
 # 6. NaN detection
 # ===========================================================================
 print("\n=== Check 6: NaN detection ===")
-# Accept torch.isnan, .isnan(), or np.isnan — all confirm NaN detection logic.
 nan_present = (
     "torch.isnan" in SOURCE
     or bool(re.search(r"\.isnan\(\)", SOURCE))
     or "np.isnan" in SOURCE
 )
 check(
-    "torch.isnan / .isnan() / np.isnan present (NaN detection logic)",
+    "torch.isnan / .isnan() / np.isnan present",
     nan_present,
 )
 
 # ===========================================================================
-# 7. Timing output — timing_results.json string
+# 7. Timing output — timing_results.json
 # ===========================================================================
 print("\n=== Check 7: Timing output ===")
 check(
@@ -212,58 +190,56 @@ check(
 )
 
 # ===========================================================================
-# 8. Video encoding — imageio used, cv2.VideoWriter absent from code
+# 8. Video encoding — imageio used, cv2.VideoWriter absent
 # ===========================================================================
 print("\n=== Check 8: Video encoding ===")
 check(
     "imageio is imported/used",
     "imageio" in SOURCE,
 )
-# Strip comments before checking for absence so that a comment like
-# "# NEVER cv2.VideoWriter" does not cause a spurious failure.
 check(
-    "cv2.VideoWriter does NOT appear in executable code (comments excluded)",
+    "cv2.VideoWriter does NOT appear in code",
     "cv2.VideoWriter" not in CODE_ONLY,
     "cv2.VideoWriter must be absent from executable code",
 )
 
 # ===========================================================================
-# 9. HF_TOKEN handling with error handling logic
+# 9. HF_TOKEN handling
 # ===========================================================================
 print("\n=== Check 9: HF_TOKEN handling ===")
 hf_token_present = "HF_TOKEN" in SOURCE
-hf_token_with_error = hf_token_present and (
+hf_token_error = hf_token_present and (
     "sys.exit" in SOURCE or "raise" in SOURCE or "ERROR" in SOURCE
 )
 check("HF_TOKEN appears in source", hf_token_present)
-check("HF_TOKEN has error handling logic", hf_token_with_error)
+check("HF_TOKEN has error handling logic", hf_token_error)
 
 # ===========================================================================
 # 10. ROCm settings
 # ===========================================================================
 print("\n=== Check 10: ROCm settings ===")
-check("allow_tf32 present",               "allow_tf32" in SOURCE)
-check("enable_flash_sdp present",         "enable_flash_sdp" in SOURCE)
+check("allow_tf32 present", "allow_tf32" in SOURCE)
+check("enable_flash_sdp present", "enable_flash_sdp" in SOURCE)
 check("enable_mem_efficient_sdp present", "enable_mem_efficient_sdp" in SOURCE)
 
 # ===========================================================================
-# 11. Env var check — PYTORCH_HIP_ALLOC_CONF or expandable_segments
+# 11. Env var check
 # ===========================================================================
 print("\n=== Check 11: Env var check ===")
-env_var_present = (
-    "PYTORCH_HIP_ALLOC_CONF" in SOURCE or "expandable_segments" in SOURCE
-)
 check(
     "PYTORCH_HIP_ALLOC_CONF or expandable_segments referenced",
-    env_var_present,
+    "PYTORCH_HIP_ALLOC_CONF" in SOURCE or "expandable_segments" in SOURCE,
 )
 
 # ===========================================================================
-# 12. Python syntax — py_compile
+# 12. Python syntax — py_compile (write .pyc to a temp file, not __pycache__)
 # ===========================================================================
 print("\n=== Check 12: Python syntax ===")
 try:
-    py_compile.compile(TARGET, doraise=True)
+    # Write compiled bytecode to a temporary file so we never pollute the
+    # source tree with __pycache__/*.pyc artifacts.
+    with tempfile.NamedTemporaryFile(suffix=".pyc", delete=True) as tmp:
+        py_compile.compile(TARGET, cfile=tmp.name, doraise=True)
     syntax_ok = True
     syntax_detail = ""
 except py_compile.PyCompileError as exc:
@@ -274,7 +250,7 @@ check("No syntax errors (py_compile)", syntax_ok, syntax_detail)
 # ===========================================================================
 # Final verdict
 # ===========================================================================
-total  = len(results)
+total = len(results)
 passed = sum(1 for _, ok, _ in results if ok)
 failed = total - passed
 
