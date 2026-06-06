@@ -59,15 +59,11 @@ def get_gpu_info() -> dict:
 
         # GPU product name — rocm-smi prints lines like:
         #   GPU[0] : Card series: AMD Instinct MI300X
-        #   GPU[0] : Card model: 0x74a1
-        #   GPU[0] : Card vendor: Advanced Micro Devices, Inc. [AMD/ATI]
-        #   GPU[0] : Card SKU: D7060100
         if "Card series:" in line_stripped or "GPU series:" in line_stripped:
             gpu_model = line_stripped.split(":", 1)[-1].strip()
 
         # VRAM total — rocm-smi prints lines like:
         #   GPU[0]          : VRAM Total Memory (B): 206158430208
-        #   GPU[0]          : VRAM Total Used Memory (B): ...
         if "VRAM Total Memory (B):" in line_stripped:
             try:
                 bytes_str = line_stripped.split(":")[-1].strip()
@@ -349,6 +345,45 @@ def _build_timing_table(run_data: dict, label: str, nan_detected: bool) -> str:
     return f"## Timing Results — {label}\n\n{table}{note}"
 
 
+def _build_output_files_section(output_files: list) -> str:
+    """Build the Output Files markdown section."""
+    if not output_files:
+        body = "_No output files found._"
+    else:
+        rows = ["| Filename | Size |", "| --- | --- |"]
+        for f in output_files:
+            rows.append(f"| {f['filename']} | {f['size_human']} |")
+        body = "\n".join(rows)
+    return f"## Output Files\n\n{body}"
+
+
+def _build_notes_section(timing_data) -> str:
+    """Build the Notes markdown section."""
+    notes_lines = [
+        "- **Attention Backend:** Flash Attention is not available on ROCm "
+        "for this model. PyTorch SDPA (memory-efficient) is used as the "
+        "fallback attention implementation.",
+        "- **Flash Attention:** `flash-attn` is not installed; "
+        "no flash attention kernels are used.",
+    ]
+
+    if timing_data is not None:
+        # Collect any warnings passed from inference
+        extra_warnings = timing_data.get("warnings") or timing_data.get("notes") or []
+        if isinstance(extra_warnings, str):
+            extra_warnings = [extra_warnings]
+        for w in extra_warnings:
+            if w:
+                notes_lines.append(f"- ⚠️ {w}")
+
+    if notes_lines:
+        body = "\n".join(notes_lines)
+    else:
+        body = "No additional notes."
+
+    return f"## Notes\n\n{body}"
+
+
 def generate_report(
     system_info: dict,
     timing_data,
@@ -511,45 +546,6 @@ def generate_report(
     sections.append(_build_notes_section(timing_data=timing_data))
 
     return "# Cosmos 2.5 Benchmark Report\n\n" + "\n\n".join(sections)
-
-
-def _build_output_files_section(output_files: list) -> str:
-    """Build the Output Files markdown section."""
-    if not output_files:
-        body = "_No output files found._"
-    else:
-        rows = ["| Filename | Size |", "| --- | --- |"]
-        for f in output_files:
-            rows.append(f"| {f['filename']} | {f['size_human']} |")
-        body = "\n".join(rows)
-    return f"## Output Files\n\n{body}"
-
-
-def _build_notes_section(timing_data) -> str:
-    """Build the Notes markdown section."""
-    notes_lines = [
-        "- **Attention Backend:** Flash Attention is not available on ROCm "
-        "for this model. PyTorch SDPA (memory-efficient) is used as the "
-        "fallback attention implementation.",
-        "- **Flash Attention:** `flash-attn` is not installed; "
-        "no flash attention kernels are used.",
-    ]
-
-    if timing_data is not None:
-        # Collect any warnings passed from inference
-        extra_warnings = timing_data.get("warnings") or timing_data.get("notes") or []
-        if isinstance(extra_warnings, str):
-            extra_warnings = [extra_warnings]
-        for w in extra_warnings:
-            if w:
-                notes_lines.append(f"- ⚠️ {w}")
-
-    if notes_lines:
-        body = "\n".join(notes_lines)
-    else:
-        body = "No additional notes."
-
-    return f"## Notes\n\n{body}"
 
 
 # ---------------------------------------------------------------------------
