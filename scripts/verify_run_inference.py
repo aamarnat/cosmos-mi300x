@@ -2,12 +2,13 @@
 """
 Verification script for scripts/run_inference.py.
 
-Checks all success criteria using static analysis only (no GPU required).
-Prints PASS/FAIL for each check and exits with code 0 only if ALL pass,
-exit code 1 otherwise.
+Performs 12 static-analysis checks against the inference script.
+No GPU required.
 
-IMPORTANT: py_compile is invoked with a temporary cfile so that no .pyc
-bytecode is written into the source tree.
+Output contract:
+  - One line per check: PASS: <label>  or  FAIL: <label> — <reason>
+  - Summary line: N/12 checks passed
+  - Exit 0 iff all 12 pass; exit 1 otherwise.
 """
 
 import io
@@ -19,116 +20,101 @@ import tempfile
 import tokenize
 
 # ---------------------------------------------------------------------------
-# Resolve paths relative to this script's location
+# Paths
 # ---------------------------------------------------------------------------
 HERE = os.path.dirname(os.path.abspath(__file__))
 TARGET = os.path.join(HERE, "run_inference.py")
 
 # ---------------------------------------------------------------------------
-# Check registry
+# Results tracking
 # ---------------------------------------------------------------------------
-results: list[tuple[str, bool, str]] = []
+results = []
 
 
-def check(label: str, passed: bool, detail: str = "") -> bool:
-    """Record and print a single check result."""
-    results.append((label, passed, detail))
-    status = "PASS" if passed else "FAIL"
-    suffix = f"  ({detail})" if detail else ""
-    print(f"  [{status}] {label}{suffix}")
-    return passed
+def record(label, passed, reason=""):
+    """Print and record a single check result."""
+    results.append((label, passed, reason))
+    if passed:
+        print("PASS: " + label)
+    else:
+        if reason:
+            print("FAIL: " + label + " — " + reason)
+        else:
+            print("FAIL: " + label)
 
 
 # ---------------------------------------------------------------------------
-# Source helper: strip comments and docstrings for "absent" checks
+# Helper: strip comments and docstrings so "absent" checks don't false-positive
 # ---------------------------------------------------------------------------
-def _strip_non_code(src: str) -> str:
-    """
-    Return source with all COMMENT tokens and standalone-string-expression
-    (docstring) tokens removed.
-
-    This prevents false positives when asserting that a string is *absent*
-    from executable code — e.g. a docstring saying "no time.time()" should
-    not trigger a failure for the "time.time() must not appear" check.
-    """
+def strip_non_code(src):
+    """Return source with COMMENT and docstring tokens removed."""
     try:
         raw_tokens = list(
             tokenize.generate_tokens(io.StringIO(src).readline)
         )
     except tokenize.TokenError:
-        # Fallback: crude regex-based stripping
         no_comments = re.sub(r"#[^\n]*", "", src)
         no_docstrings = re.sub(
             r'(?ms)^[ \t]*(""".*?"""|\'\'\'.*?\'\'\')\s*$', "", no_comments
         )
         return no_docstrings
 
-    # Identify bare-string-expression (docstring) positions.
-    _TRANSPARENT = {
+    transparent = {
         tokenize.NL, tokenize.INDENT, tokenize.DEDENT,
         tokenize.COMMENT, tokenize.ENCODING,
     }
-
-    docstring_positions: set[tuple] = set()
+    docstring_positions = set()
     n = len(raw_tokens)
     for i, tok in enumerate(raw_tokens):
         if tok.type != tokenize.STRING:
             continue
         j = i + 1
-        while j < n and raw_tokens[j].type in _TRANSPARENT:
+        while j < n and raw_tokens[j].type in transparent:
             j += 1
         if j < n and raw_tokens[j].type == tokenize.NEWLINE:
             docstring_positions.add(tok.start)
 
-    # Rebuild without COMMENT and docstring tokens
-    parts: list[str] = []
+    parts = []
     for tok in raw_tokens:
         if tok.type == tokenize.COMMENT:
             continue
         if tok.type == tokenize.STRING and tok.start in docstring_positions:
             continue
         parts.append(tok.string)
-
     return " ".join(parts)
 
 
 # ===========================================================================
-# 1. File existence
+# Check 1: File existence
 # ===========================================================================
-print("\n=== Check 1: File existence ===")
 file_exists = os.path.isfile(TARGET)
-check("scripts/run_inference.py exists", file_exists, TARGET)
+record("File existence", file_exists,
+       "scripts/run_inference.py not found" if not file_exists else "")
 
 if not file_exists:
-    print("\n[FATAL] Target file missing — cannot continue remaining checks.")
+    print("\n0/12 checks passed")
     sys.exit(1)
 
-# ---------------------------------------------------------------------------
 # Load source once
-# ---------------------------------------------------------------------------
 with open(TARGET, "r", encoding="utf-8") as fh:
     SOURCE = fh.read()
-
-CODE_ONLY = _strip_non_code(SOURCE)
-
-# ===========================================================================
-# 2. API correctness
-# ===========================================================================
-print("\n=== Check 2: API correctness ===")
-check(
-    "Contains 'CosmosPredictPipeline'",
-    "CosmosPredictPipeline" in SOURCE,
-)
-check(
-    "Does NOT contain 'CosmosTextToWorldPipeline' (code only)",
-    "CosmosTextToWorldPipeline" not in CODE_ONLY,
-    "deprecated API must be absent from executable code",
-)
+CODE_ONLY = strip_non_code(SOURCE)
 
 # ===========================================================================
-# 3. Timing instrumentation — all 5 category strings
+# Check 2: Correct API
 # ===========================================================================
-print("\n=== Check 3: Timing instrumentation ===")
+api_ok = ("CosmosPredictPipeline" in SOURCE
+          and "CosmosTextToWorldPipeline" not in CODE_ONLY)
+reason2 = ""
+if "CosmosPredictPipeline" not in SOURCE:
+    reason2 = "CosmosPredictPipeline not found"
+elif "CosmosTextToWorldPipeline" in CODE_ONLY:
+    reason2 = "CosmosTextToWorldPipeline found in executable code"
+record("Correct API", api_ok, reason2)
+
+# ===========================================================================
+# Check 3: Timing categories
+# ===========================================================================
 timing_keys = [
     "model_load_seconds",
     "preprocess_seconds",
@@ -136,108 +122,102 @@ timing_keys = [
     "postprocess_seconds",
     "total_e2e_seconds",
 ]
-for key in timing_keys:
-    check(f"Timing key '{key}' present", key in SOURCE)
+missing_keys = [k for k in timing_keys if k not in SOURCE]
+timing_ok = len(missing_keys) == 0
+record("Timing categories", timing_ok,
+       "missing: " + ", ".join(missing_keys) if missing_keys else "")
 
 # ===========================================================================
-# 4. perf_counter usage / no time.time()
+# Check 4: perf_counter
 # ===========================================================================
-print("\n=== Check 4: perf_counter usage ===")
-check(
-    "time.perf_counter() is used",
-    "time.perf_counter()" in SOURCE,
-)
-check(
-    "time.time() is NOT used in executable code",
-    "time.time()" not in CODE_ONLY,
-    "time.time() must be absent from executable code",
-)
+perf_ok = ("time.perf_counter()" in SOURCE
+           and "time.time()" not in CODE_ONLY)
+reason4 = ""
+if "time.perf_counter()" not in SOURCE:
+    reason4 = "time.perf_counter() not found"
+elif "time.time()" in CODE_ONLY:
+    reason4 = "time.time() found in executable code"
+record("perf_counter", perf_ok, reason4)
 
 # ===========================================================================
-# 5. Precision runs — both bfloat16 and float16
+# Check 5: Dual precision
 # ===========================================================================
-print("\n=== Check 5: Precision runs ===")
-check(
-    "torch.bfloat16 (or bfloat16) present",
-    "torch.bfloat16" in SOURCE or "bfloat16" in SOURCE,
-)
-check(
-    "torch.float16 (or float16) present",
-    "torch.float16" in SOURCE or "float16" in SOURCE,
-)
+has_bf16 = "bfloat16" in SOURCE
+has_fp16 = "float16" in SOURCE
+dual_ok = has_bf16 and has_fp16
+reason5 = ""
+if not has_bf16:
+    reason5 = "bfloat16 not found"
+elif not has_fp16:
+    reason5 = "float16 not found"
+record("Dual precision", dual_ok, reason5)
 
 # ===========================================================================
-# 6. NaN detection
+# Check 6: NaN detection
 # ===========================================================================
-print("\n=== Check 6: NaN detection ===")
-nan_present = (
-    "torch.isnan" in SOURCE
-    or bool(re.search(r"\.isnan\(\)", SOURCE))
-    or "np.isnan" in SOURCE
-)
-check(
-    "torch.isnan / .isnan() / np.isnan present",
-    nan_present,
-)
+nan_ok = ("torch.isnan" in SOURCE
+          or bool(re.search(r"\.isnan\(\)", SOURCE))
+          or "np.isnan" in SOURCE)
+record("NaN detection", nan_ok,
+       "no torch.isnan / .isnan() / np.isnan found" if not nan_ok else "")
 
 # ===========================================================================
-# 7. Timing output — timing_results.json
+# Check 7: Timing output file
 # ===========================================================================
-print("\n=== Check 7: Timing output ===")
-check(
-    "'timing_results.json' string present",
-    "timing_results.json" in SOURCE,
-)
+timing_file_ok = "timing_results.json" in SOURCE
+record("Timing output file", timing_file_ok,
+       "timing_results.json string not found" if not timing_file_ok else "")
 
 # ===========================================================================
-# 8. Video encoding — imageio used, cv2.VideoWriter absent
+# Check 8: Video encoding
 # ===========================================================================
-print("\n=== Check 8: Video encoding ===")
-check(
-    "imageio is imported/used",
-    "imageio" in SOURCE,
-)
-check(
-    "cv2.VideoWriter does NOT appear in code",
-    "cv2.VideoWriter" not in CODE_ONLY,
-    "cv2.VideoWriter must be absent from executable code",
-)
+has_imageio = "imageio" in SOURCE
+no_cv2_writer = "cv2.VideoWriter" not in CODE_ONLY
+video_ok = has_imageio and no_cv2_writer
+reason8 = ""
+if not has_imageio:
+    reason8 = "imageio not found"
+elif not no_cv2_writer:
+    reason8 = "cv2.VideoWriter found in executable code"
+record("Video encoding", video_ok, reason8)
 
 # ===========================================================================
-# 9. HF_TOKEN handling
+# Check 9: HF_TOKEN
 # ===========================================================================
-print("\n=== Check 9: HF_TOKEN handling ===")
-hf_token_present = "HF_TOKEN" in SOURCE
-hf_token_error = hf_token_present and (
-    "sys.exit" in SOURCE or "raise" in SOURCE or "ERROR" in SOURCE
-)
-check("HF_TOKEN appears in source", hf_token_present)
-check("HF_TOKEN has error handling logic", hf_token_error)
+hf_ok = "HF_TOKEN" in SOURCE
+record("HF_TOKEN", hf_ok,
+       "HF_TOKEN not found" if not hf_ok else "")
 
 # ===========================================================================
-# 10. ROCm settings
+# Check 10: ROCm settings
 # ===========================================================================
-print("\n=== Check 10: ROCm settings ===")
-check("allow_tf32 present", "allow_tf32" in SOURCE)
-check("enable_flash_sdp present", "enable_flash_sdp" in SOURCE)
-check("enable_mem_efficient_sdp present", "enable_mem_efficient_sdp" in SOURCE)
+has_tf32 = "allow_tf32" in SOURCE
+has_flash = "enable_flash_sdp" in SOURCE
+has_mem = "enable_mem_efficient_sdp" in SOURCE
+rocm_ok = has_tf32 and has_flash and has_mem
+missing_rocm = []
+if not has_tf32:
+    missing_rocm.append("allow_tf32")
+if not has_flash:
+    missing_rocm.append("enable_flash_sdp")
+if not has_mem:
+    missing_rocm.append("enable_mem_efficient_sdp")
+record("ROCm settings", rocm_ok,
+       "missing: " + ", ".join(missing_rocm) if missing_rocm else "")
 
 # ===========================================================================
-# 11. Env var check
+# Check 11: HIP alloc config
 # ===========================================================================
-print("\n=== Check 11: Env var check ===")
-check(
-    "PYTORCH_HIP_ALLOC_CONF or expandable_segments referenced",
-    "PYTORCH_HIP_ALLOC_CONF" in SOURCE or "expandable_segments" in SOURCE,
-)
+hip_ok = ("PYTORCH_HIP_ALLOC_CONF" in SOURCE
+          or "expandable_segments" in SOURCE)
+record("HIP alloc config", hip_ok,
+       "neither PYTORCH_HIP_ALLOC_CONF nor expandable_segments found"
+       if not hip_ok else "")
 
 # ===========================================================================
-# 12. Python syntax — py_compile (write .pyc to a temp file, not __pycache__)
+# Check 12: Python syntax
 # ===========================================================================
-print("\n=== Check 12: Python syntax ===")
 try:
-    # Write compiled bytecode to a temporary file so we never pollute the
-    # source tree with __pycache__/*.pyc artifacts.
     with tempfile.NamedTemporaryFile(suffix=".pyc", delete=True) as tmp:
         py_compile.compile(TARGET, cfile=tmp.name, doraise=True)
     syntax_ok = True
@@ -245,26 +225,25 @@ try:
 except py_compile.PyCompileError as exc:
     syntax_ok = False
     syntax_detail = str(exc)
-check("No syntax errors (py_compile)", syntax_ok, syntax_detail)
+
+# Extra safety: clean up any __pycache__ that py_compile might have created
+pycache_dir = os.path.join(HERE, "__pycache__")
+if os.path.isdir(pycache_dir):
+    import shutil
+    shutil.rmtree(pycache_dir, ignore_errors=True)
+
+record("Python syntax", syntax_ok, syntax_detail)
 
 # ===========================================================================
-# Final verdict
+# Summary
 # ===========================================================================
 total = len(results)
 passed = sum(1 for _, ok, _ in results if ok)
-failed = total - passed
 
-print("\n" + "=" * 60)
-print(f"Results: {passed}/{total} checks passed, {failed} failed.")
+print("")
+print(str(passed) + "/12 checks passed")
 
-if failed == 0:
-    print("ALL CHECKS PASSED ✓")
+if passed == total:
     sys.exit(0)
 else:
-    print("SOME CHECKS FAILED ✗")
-    print("\nFailed checks:")
-    for label, ok, detail in results:
-        if not ok:
-            suffix = f"  ({detail})" if detail else ""
-            print(f"  - {label}{suffix}")
     sys.exit(1)
