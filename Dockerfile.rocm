@@ -2,17 +2,17 @@
 # Fallback if primary unavailable: rocm/pytorch:rocm6.2_ubuntu22.04_py3.10_pytorch_release_2.3.0
 FROM rocm/pytorch:rocm6.2.3_ubuntu22.04_py3.10_pytorch_release_2.3.0
 
-# Install required Python packages in a single layer with pinned minimum versions
+# Install required Python packages in a single layer with exact version pins
 RUN pip install --no-cache-dir \
-    "diffusers>=0.33.0" \
-    "transformers>=4.48.0" \
-    "accelerate>=0.34.0" \
-    safetensors \
-    einops \
-    opencv-python-headless \
-    "imageio[ffmpeg]" \
-    pillow \
-    matplotlib
+    "diffusers==0.33.0" \
+    "transformers==4.48.0" \
+    "accelerate==0.34.0" \
+    "safetensors==0.4.3" \
+    "einops==0.8.0" \
+    "opencv-python-headless==4.10.0.84" \
+    "imageio[ffmpeg]==2.36.1" \
+    "pillow==10.4.0" \
+    "matplotlib==3.9.2"
 
 # Environment variables for ROCm/HIP memory and device configuration
 ENV PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
